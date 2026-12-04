@@ -478,7 +478,9 @@ fn button_needs_divert(button: ButtonId, binding: &Binding) -> bool {
     }
 }
 
-/// Resolve the per-button double-click debounce window for `config_key`.
+/// Resolve the per-button double-click debounce window for `config_key`,
+/// preferring an explicit [`MultiClickBinding::debounce_ms`] over the
+/// per-button `DeviceConfig::button_debounce` fallback.
 pub(crate) fn resolve_button_debounce(
     config: &Config,
     config_key: &str,
@@ -486,11 +488,14 @@ pub(crate) fn resolve_button_debounce(
 ) -> BTreeMap<ButtonId, std::time::Duration> {
     let mut button_debounce = BTreeMap::new();
     for button in ButtonId::ALL {
-        if let Some(ms) = config.button_debounce_ms(config_key, button) {
-            button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
-        } else if let Some(Binding::MultiClick(mc)) = bindings.get(&button)
-            && let Some(ms) = mc.debounce_ms()
-        {
+        let ms = bindings
+            .get(&button)
+            .and_then(|binding| match binding {
+                Binding::MultiClick(mc) => mc.debounce_ms(),
+                _ => None,
+            })
+            .or_else(|| config.button_debounce_ms(config_key, button));
+        if let Some(ms) = ms {
             button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
         }
     }
@@ -1447,6 +1452,7 @@ mod tests {
         cfg.set_binding("2b042", ButtonId::Back, implicit.clone());
         cfg.set_binding("2b042", ButtonId::Forward, explicit.clone());
         cfg.set_button_debounce("2b042", ButtonId::Back, 180);
+        cfg.set_button_debounce("2b042", ButtonId::Forward, 180);
 
         let plan = plan_for_device(&cfg, "2b042", route(), None, 0, true);
         assert_eq!(

@@ -1295,3 +1295,188 @@ async fn held_wheel_zoom_suppresses_click_and_posts_magnification() {
     scroll.shutdown();
     actions.shutdown();
 }
+
+async fn drain_triggered_actions(
+    events: &std::sync::mpsc::Receiver<Action>,
+    wait: Duration,
+) -> Vec<Action> {
+    tokio::time::sleep(wait).await;
+    let mut triggered = Vec::new();
+    while let Ok(action) = events.try_recv() {
+        triggered.push(action);
+    }
+    triggered
+}
+
+#[tokio::test]
+async fn gesture_double_click_with_none_click_demotes_after_150ms_debounce_expiry() {
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (mut actions, events) = crate::runtime::TestActionRuntime::new();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+        openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+
+    for click_binding in [Some(Action::None), None] {
+        let mut configured = plan();
+        let mut map = std::collections::BTreeMap::new();
+        if let Some(click) = click_binding {
+            map.insert(GestureDirection::Click, click);
+        }
+        map.insert(GestureDirection::DoubleClick, Action::SmartZoom);
+        configured
+            .dispatch
+            .gesture_bindings
+            .insert(ButtonId::GestureButton, map);
+        configured
+            .dispatch
+            .button_debounce
+            .insert(ButtonId::GestureButton, Duration::from_millis(150));
+        let session = live_session_from_plan(1, configured);
+        let id = session.id().clone();
+
+        // 1. Tap 1 (Click -> None/omitted) arms the 150ms debounce window.
+        dispatch_gesture_tap(
+            &mut dispatcher,
+            &id,
+            session.dispatch(),
+            ButtonId::GestureButton,
+            GestureDirection::Click,
+        );
+        assert!(
+            drain_triggered_actions(&events, Duration::from_millis(200))
+                .await
+                .is_empty(),
+            "lone tap with Click = None/omitted must not fire anything after 150ms expiry"
+        );
+
+        // 2. Tap 2 at ~200ms (> 150ms button_debounce, < 400ms CaptureAccum window):
+        // CaptureAccum emits DoubleClick, which must demote to Click (None)
+        // instead of misfiring SmartZoom, and re-arm the 150ms window for Tap 2.
+        dispatch_gesture_tap(
+            &mut dispatcher,
+            &id,
+            session.dispatch(),
+            ButtonId::GestureButton,
+            GestureDirection::DoubleClick,
+        );
+        assert!(
+            drain_triggered_actions(&events, Duration::from_millis(40))
+                .await
+                .is_empty(),
+            "expired DoubleClick must demote to Click (None) and not misfire SmartZoom"
+        );
+
+        // 3. Tap 3 within 150ms of Tap 2 IS a genuine double click and fires SmartZoom.
+        dispatch_gesture_tap(
+            &mut dispatcher,
+            &id,
+            session.dispatch(),
+            ButtonId::GestureButton,
+            GestureDirection::DoubleClick,
+        );
+        assert_eq!(
+            drain_triggered_actions(&events, Duration::from_millis(40)).await,
+            vec![Action::SmartZoom],
+            "rapid follow-up tap after demoted tap must fire SmartZoom"
+        );
+        // Let Tap 2's window settle before starting the next iteration.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    scroll.shutdown();
+    assert!(actions.shutdown());
+}
+
+#[tokio::test]
+async fn gesture_double_click_with_none_click_promotes_within_600ms_debounce_window() {
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (mut actions, events) = crate::runtime::TestActionRuntime::new();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+        openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+
+    let mut configured = plan();
+    configured.dispatch.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [
+            (GestureDirection::Click, Action::None),
+            (GestureDirection::DoubleClick, Action::SmartZoom),
+        ]
+        .into(),
+    );
+    configured
+        .dispatch
+        .button_debounce
+        .insert(ButtonId::GestureButton, Duration::from_millis(600));
+    let session = live_session_from_plan(1, configured);
+    let id = session.id().clone();
+
+    // 1. Tap 1 (Click -> Action::None) arms the 600ms debounce window.
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 2. Tap 2 at 450ms (> 400ms CaptureAccum window, < 600ms button_debounce):
+    // CaptureAccum classifies it as Click, which must promote to DoubleClick.
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    assert_eq!(
+        drain_triggered_actions(&events, Duration::from_millis(40)).await,
+        vec![Action::SmartZoom],
+        "second tap within 600ms button_debounce must promote Click to DoubleClick (SmartZoom)"
+    );
+
+    // 3. After the 600ms debounce expires, a subsequent Click stays a fresh Click (no SmartZoom).
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    assert!(
+        drain_triggered_actions(&events, Duration::from_millis(40))
+            .await
+            .is_empty(),
+        "second tap after 600ms button_debounce expiry must not promote to DoubleClick"
+    );
+
+    scroll.shutdown();
+    assert!(actions.shutdown());
+}

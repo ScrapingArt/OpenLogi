@@ -912,7 +912,9 @@ impl ActionDispatcher {
         let dispatcher = self.clone();
         Some(handle.spawn(async move {
             tokio::time::sleep(delay).await;
-            dispatcher.dispatch_pointer_action(&action, device_key.as_deref(), pointer);
+            if action != Action::None {
+                dispatcher.dispatch_pointer_action(&action, device_key.as_deref(), pointer);
+            }
         }))
     }
 
@@ -1046,6 +1048,57 @@ impl ActionDispatcher {
     /// depend on Accessibility and remains active when the native hook stops.
     pub fn cancel_hook_buttons(&self) {
         self.buttons.cancel_hooks();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestActionRuntime {
+    dispatcher: ActionDispatcher,
+    buttons: ButtonRuntimeOwner,
+}
+
+#[cfg(test)]
+impl TestActionRuntime {
+    pub(crate) fn new() -> (Self, mpsc::Receiver<Action>) {
+        let (triggered_tx, triggered_rx) = mpsc::channel();
+        let buttons = ButtonRuntimeOwner::spawn(move |event| {
+            if let ButtonRuntimeEvent::Triggered { action, .. } = event {
+                let _ = triggered_tx.send(action);
+            }
+        })
+        .expect("button worker should start");
+        let (action_ring, _ring_events) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = ActionDispatcher {
+            executor: ActionExecutor {
+                dpi_cycle: Arc::new(RwLock::new(DpiCycles::default())),
+                pointer_speeds: Arc::default(),
+                access: DeviceAccess {
+                    channel: Arc::new(RwLock::new(None)),
+                    registry: openlogi_hid::ChannelRegistry::default(),
+                    receiver_access: crate::receiver_access::ReceiverAccess::default(),
+                    device_io: openlogi_hid::device_io_channel().1,
+                    transport_turns: crate::hardware::TransportTurns::default(),
+                },
+                requests: action_ring,
+            },
+            buttons: buttons.input(),
+            tokio_handle: tokio::runtime::Handle::try_current().ok(),
+        };
+        (
+            Self {
+                dispatcher,
+                buttons,
+            },
+            triggered_rx,
+        )
+    }
+
+    pub(crate) fn dispatcher(&self) -> ActionDispatcher {
+        self.dispatcher.clone()
+    }
+
+    pub(crate) fn shutdown(&mut self) -> bool {
+        self.buttons.shutdown()
     }
 }
 

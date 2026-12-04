@@ -330,7 +330,6 @@ impl InputDispatcher {
             p.task.abort();
         }
         let has_double_click = binds_explicitly(plan, button, GestureDirection::DoubleClick);
-        let has_click = binds_explicitly(plan, button, GestureDirection::Click);
         // A finished task already fired its single click (`second_down` stays
         // false because ButtonDown pruned it); only an active pending click
         // aborted on the 2nd press promotes to DoubleClick. Conversely, if
@@ -340,24 +339,22 @@ impl InputDispatcher {
             direction = GestureDirection::DoubleClick;
         } else if direction == GestureDirection::DoubleClick
             && has_double_click
-            && has_click
             && pending.as_ref().is_none_or(|p| !p.second_down)
         {
             direction = GestureDirection::Click;
         }
-        let Some(action) = resolve_gesture_action(plan, button, direction) else {
-            debug!(key, %button, ?direction, "gesture with no binding — ignored");
-            return;
-        };
+        let action = resolve_gesture_action(plan, button, direction);
 
         // Only an explicit non-None double-click binding defers the single
         // click; `resolve_gesture_action` falls back to Click for an unbound
         // DoubleClick, which must not delay single clicks or merge two quick
-        // ones.
+        // ones. Even when Click is Action::None or omitted, arm the debounce
+        // window so a subsequent tap within `button_debounce` promotes to
+        // DoubleClick and an expired window demotes CaptureAccum's DoubleClick.
         if direction == GestureDirection::Click
             && has_double_click
             && let Some(task) = self.outputs.actions.spawn_delayed_pointer_action(
-                action.clone(),
+                action.cloned().unwrap_or(Action::None),
                 Some(key.to_owned()),
                 plan.pointer.as_ref().map(|pointer| pointer.press(button)),
                 plan.debounce_for(button),
@@ -373,6 +370,11 @@ impl InputDispatcher {
             );
             return;
         }
+
+        let Some(action) = action else {
+            debug!(key, %button, ?direction, "gesture with no binding — ignored");
+            return;
+        };
 
         debug!(key, %button, ?direction, action = %action.label(), "gesture → action");
         if !self
