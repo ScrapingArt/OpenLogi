@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use openlogi_core::binding::{
-    Action, Binding, ButtonId, GamingLayout, GestureDirection, KeypadPage, LongPressBinding,
-    WheelHoldBinding,
+    Action, Binding, ButtonId, DEFAULT_DOUBLE_CLICK_TIMEOUT, GamingLayout, GestureDirection,
+    HeldWheel, KeypadPage, LongPressBinding, MultiClickBinding, WheelHoldBinding,
+    default_binding_on,
 };
 use openlogi_core::bindings::{
     bindings_for, button_bindings_for, hidpp_gesture_maps_for, oshook_gestures_for,
@@ -826,4 +827,306 @@ impl AppState {
         self.persist_and_reload("gesture binding");
         events
     }
+
+    /// The `(click, double, triple, hold)` trigger actions for `button` in the
+    /// selected device's global profile.
+    #[must_use]
+    pub fn button_triggers(
+        &self,
+        button: ButtonId,
+    ) -> (Action, Option<Action>, Option<Action>, Option<Action>) {
+        let layout = self.current_gaming_layout();
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+        else {
+            let default = self
+                .bindings
+                .button_bindings
+                .get(&button)
+                .cloned()
+                .unwrap_or_else(|| default_binding_on(layout, button));
+            return (default, None, None, None);
+        };
+        let bindings = self.config.stored_bindings(key);
+        match bindings.get(&button) {
+            Some(Binding::MultiClick(b)) => (
+                b.click().clone(),
+                Some(b.double().clone()),
+                b.triple().cloned(),
+                b.hold().cloned(),
+            ),
+            Some(Binding::LongPress(b)) => (b.short().clone(), None, None, Some(b.long().clone())),
+            Some(Binding::Single(a)) => (a.clone(), None, None, None),
+            Some(Binding::WheelHold(b)) => (b.click().clone(), None, None, None),
+            Some(b @ Binding::Gesture(_)) => (b.click_action(), None, None, None),
+            None => (default_binding_on(layout, button), None, None, None),
+        }
+    }
+
+    /// The held-wheel behavior (`HorizontalScroll` or `Zoom`) configured on
+    /// `button` in the selected device's global profile, if any.
+    #[must_use]
+    pub fn button_wheel_hold_mode(&self, button: ButtonId) -> Option<HeldWheel> {
+        let key = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)?;
+        self.config
+            .stored_bindings(key)
+            .get(&button)
+            .and_then(Binding::wheel_hold_mode)
+    }
+
+    /// Update or clear a specific trigger slot (`Click`, `DoubleClick`, `Hold`)
+    /// on `button` in the global normal profile, preserving the other slots,
+    /// any `WheelHold` mode on `Click`, and any `MultiClickBinding::debounce_ms`.
+    pub fn commit_trigger_binding(
+        &mut self,
+        button: ButtonId,
+        slot: TriggerSlot,
+        action: Option<Action>,
+    ) -> StateEvents {
+        if self.editing_app().is_some() || self.binding_layer() == BindingLayer::GShift {
+            return if let (TriggerSlot::Click, Some(action)) = (slot, action) {
+                self.commit_binding(button, action)
+            } else {
+                debug!(
+                    ?button,
+                    ?slot,
+                    "secondary trigger slots are not editable in per-app or G-Shift scope"
+                );
+                self.for_current_device(StateEvent::BindingsChanged)
+            };
+        }
+
+        let events = self.for_current_device(StateEvent::BindingsChanged);
+        let (click, double, triple, hold) = self.button_triggers(button);
+        let wheel_mode = self.button_wheel_hold_mode(button);
+        let key = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string);
+        let debounce_ms = key.as_deref().and_then(|k| {
+            self.config
+                .stored_bindings(k)
+                .get(&button)
+                .and_then(Binding::multi_click)
+                .and_then(MultiClickBinding::debounce_ms)
+        });
+        let new_binding = resolve_trigger_binding(
+            slot,
+            action,
+            TriggerParts {
+                click,
+                double,
+                triple,
+                hold,
+                wheel_mode,
+                debounce_ms,
+            },
+        );
+
+        self.bindings
+            .button_bindings
+            .insert(button, new_binding.click_action());
+        let Some(key) = key else {
+            debug!(
+                ?button,
+                "no persistent device key — binding kept in memory only"
+            );
+            return events;
+        };
+
+        self.config.edit(|config| {
+            config.set_binding(&key, button, new_binding);
+        });
+        self.refresh_binding_projections();
+        self.persist_and_reload("trigger binding");
+        events
+    }
+
+    /// Set or clear the wheel-hold mode (`HorizontalScroll`, `Zoom`, or `None`)
+    /// on `button` in the selected device's global profile.
+    pub fn commit_wheel_hold_mode(
+        &mut self,
+        button: ButtonId,
+        mode: Option<HeldWheel>,
+    ) -> StateEvents {
+        let events = self.for_current_device(StateEvent::BindingsChanged);
+        if !button.supports_wheel_hold() {
+            debug!(?button, "wheel-hold is not supported for this control");
+            return events;
+        }
+        if self.editing_app().is_some() || self.binding_layer() == BindingLayer::GShift {
+            debug!(
+                ?button,
+                "wheel-hold is not editable outside the global profile"
+            );
+            return events;
+        }
+        if mode.is_some()
+            && !self
+                .current_record()
+                .and_then(|record| record.capabilities)
+                .is_some_and(|caps| caps.virtual_thumbwheel)
+        {
+            debug!("wheel-hold requires measured raw-wheel support");
+            return events;
+        }
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string)
+        else {
+            return events;
+        };
+        self.config.edit(|config| {
+            config.set_wheel_hold_mode(&key, button, mode);
+        });
+        self.refresh_binding_projections();
+        self.persist_and_reload("wheel hold mode");
+        events
+    }
+
+    /// Double-click debounce duration in milliseconds for `button`, falling back
+    /// to [`DEFAULT_DOUBLE_CLICK_TIMEOUT`].
+    #[must_use]
+    pub fn button_debounce_ms(&self, button: ButtonId) -> u32 {
+        let default = u32::try_from(DEFAULT_DOUBLE_CLICK_TIMEOUT.as_millis()).unwrap_or(400);
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+        else {
+            return default;
+        };
+        self.config
+            .button_debounce_ms(key, button)
+            .unwrap_or(default)
+    }
+
+    /// Persist a per-button double-click debounce duration in milliseconds
+    /// (clamped to `150..=1000`) and reload the agent.
+    pub fn commit_button_debounce(&mut self, button: ButtonId, debounce_ms: u32) -> StateEvents {
+        let events = self.for_current_device(StateEvent::BindingsChanged);
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string)
+        else {
+            return events;
+        };
+        self.config.edit(|config| {
+            config.set_button_debounce(&key, button, debounce_ms);
+        });
+        self.persist_and_reload("button debounce");
+        events
+    }
+
+    /// Clear any per-button double-click debounce override on `button` and
+    /// reload the agent.
+    pub fn clear_button_debounce(&mut self, button: ButtonId) -> StateEvents {
+        let events = self.for_current_device(StateEvent::BindingsChanged);
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string)
+        else {
+            return events;
+        };
+        self.config.edit(|config| {
+            config.clear_button_debounce(&key, button);
+        });
+        self.persist_and_reload("button debounce");
+        events
+    }
+}
+
+struct TriggerParts {
+    click: Action,
+    double: Option<Action>,
+    triple: Option<Action>,
+    hold: Option<Action>,
+    wheel_mode: Option<HeldWheel>,
+    debounce_ms: Option<u32>,
+}
+
+fn multi_click_binding(
+    click: Action,
+    double: Action,
+    triple: Option<Action>,
+    hold: Option<Action>,
+    debounce_ms: Option<u32>,
+) -> Binding {
+    Binding::MultiClick(
+        MultiClickBinding::with_triple_and_hold(click, double, triple, hold)
+            .with_debounce(debounce_ms),
+    )
+}
+
+fn resolve_trigger_binding(
+    slot: TriggerSlot,
+    action: Option<Action>,
+    parts: TriggerParts,
+) -> Binding {
+    let TriggerParts {
+        click,
+        double,
+        triple,
+        hold,
+        wheel_mode,
+        debounce_ms,
+    } = parts;
+    match slot {
+        TriggerSlot::Click => {
+            let new_click = action.unwrap_or(click);
+            if let Some(wh) = wheel_mode {
+                match wh {
+                    HeldWheel::HorizontalScroll => {
+                        Binding::WheelHold(WheelHoldBinding::horizontal_scroll(new_click))
+                    }
+                    HeldWheel::Zoom => Binding::WheelHold(WheelHoldBinding::zoom(new_click)),
+                }
+            } else if let Some(d) = double {
+                multi_click_binding(new_click, d, triple, hold, debounce_ms)
+            } else if let Some(h) = hold {
+                Binding::LongPress(LongPressBinding::new(new_click, h))
+            } else {
+                Binding::Single(new_click)
+            }
+        }
+        TriggerSlot::DoubleClick => {
+            if let Some(new_double) = action {
+                multi_click_binding(click, new_double, triple, hold, debounce_ms)
+            } else if let Some(h) = hold {
+                Binding::LongPress(LongPressBinding::new(click, h))
+            } else {
+                Binding::Single(click)
+            }
+        }
+        TriggerSlot::Hold => {
+            if let Some(new_hold) = action {
+                if let Some(d) = double {
+                    multi_click_binding(click, d, triple, Some(new_hold), debounce_ms)
+                } else {
+                    Binding::LongPress(LongPressBinding::new(click, new_hold))
+                }
+            } else if let Some(d) = double {
+                multi_click_binding(click, d, triple, None, debounce_ms)
+            } else {
+                Binding::Single(click)
+            }
+        }
+    }
+}
+
+/// A specific trigger slot for multi-action button configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriggerSlot {
+    /// Primary single click.
+    #[default]
+    Click,
+    /// Rapid double click.
+    DoubleClick,
+    /// Press and hold past threshold.
+    Hold,
 }

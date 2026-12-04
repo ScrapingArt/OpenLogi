@@ -9,6 +9,7 @@ use super::hotspots::MouseControlId;
 use super::inspector::{InvalidDrafts, ShortcutMode};
 use super::thumbwheel::ThumbwheelDirection;
 use crate::features::binding_editor::ShortcutRecorder;
+use crate::state::TriggerSlot;
 
 /// The binding editor's mode. Transitions consume the mode and return the
 /// next one, so whatever leaves a mode drops what it held: closing the
@@ -58,6 +59,15 @@ impl EditorMode {
             selection.set_gesture_direction(direction);
         }
         mode
+    }
+
+    /// Select which trigger slot (`Click`, `DoubleClick`, `Hold`) the open
+    /// button picker targets.
+    pub(super) fn select_trigger_slot(mut self, slot: TriggerSlot) -> Self {
+        if let Some(selection) = self.selection_mut() {
+            selection.set_trigger_slot(slot);
+        }
+        self
     }
 
     /// Open the picker on the selection with fresh drafts.
@@ -305,11 +315,13 @@ pub(super) enum Selection {
     Button {
         button: ButtonId,
         direction: GestureDirection,
+        trigger_slot: TriggerSlot,
     },
     /// The haptic panel: a button that also keeps the press-force slider
     /// while its inspector shows one.
     HapticPanel {
         direction: GestureDirection,
+        trigger_slot: TriggerSlot,
         press_force: Option<ForceSensingSlider>,
     },
 }
@@ -323,11 +335,13 @@ impl Selection {
             },
             MouseControlId::Button(ButtonId::HapticPanel) => Self::HapticPanel {
                 direction: GestureDirection::Click,
+                trigger_slot: TriggerSlot::Click,
                 press_force: None,
             },
             MouseControlId::Button(button) => Self::Button {
                 button,
                 direction: GestureDirection::Click,
+                trigger_slot: TriggerSlot::Click,
             },
         }
     }
@@ -344,8 +358,29 @@ impl Selection {
     pub(super) fn button(&self) -> Option<(ButtonId, GestureDirection)> {
         match self {
             Self::Thumbwheel { .. } => None,
-            Self::Button { button, direction } => Some((*button, *direction)),
+            Self::Button {
+                button, direction, ..
+            } => Some((*button, *direction)),
             Self::HapticPanel { direction, .. } => Some((ButtonId::HapticPanel, *direction)),
+        }
+    }
+
+    /// The active multi-click/hold trigger slot on a selected button.
+    pub(super) fn trigger_slot(&self) -> TriggerSlot {
+        match self {
+            Self::Thumbwheel { .. } => TriggerSlot::Click,
+            Self::Button { trigger_slot, .. } | Self::HapticPanel { trigger_slot, .. } => {
+                *trigger_slot
+            }
+        }
+    }
+
+    fn set_trigger_slot(&mut self, slot: TriggerSlot) {
+        match self {
+            Self::Thumbwheel { .. } => {}
+            Self::Button { trigger_slot, .. } | Self::HapticPanel { trigger_slot, .. } => {
+                *trigger_slot = slot;
+            }
         }
     }
 

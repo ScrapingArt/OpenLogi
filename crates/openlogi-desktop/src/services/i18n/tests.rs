@@ -134,3 +134,25 @@ fn scroll_engine_translation_keys_resolve() {
     assert!(caption.contains("Options+ Classic"));
     assert!(!caption.contains("%{"));
 }
+
+#[test]
+fn button_inspector_translation_keys_resolve() {
+    let _locale = super::LOCALE_LOCK.lock();
+    rust_i18n::set_locale("en");
+    let covered = |key: &str| rust_i18n::t!(key) != key;
+    for key in [
+        "actions.gestures",
+        "actions.single_click",
+        "actions.double_click",
+        "actions.debounce",
+        "actions.click_and_hold",
+        "actions.add_double_click",
+        "actions.add_click_and_hold",
+        "actions.hold_and_scroll",
+        "actions.hold_and_scroll_description",
+        "actions.pinch_to_zoom",
+        "actions.side_scroll",
+    ] {
+        assert!(covered(key), "missing key {key}");
+    }
+}

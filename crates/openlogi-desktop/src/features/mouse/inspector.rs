@@ -11,11 +11,16 @@ use gpui::{
 };
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Selectable as _, Sizable as _, button::Button, h_flex,
-    input::InputState, scroll::ScrollableElement as _, v_flex,
+    Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup},
+    h_flex,
+    input::InputState,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use openlogi_core::binding::{
-    Action, ButtonId, GamingLayout, GestureDirection, default_binding, default_binding_on,
+    Action, ButtonId, GamingLayout, GestureDirection, HeldWheel, default_binding,
+    default_binding_on,
 };
 
 use super::editor_mode::Selection;
@@ -26,7 +31,7 @@ use crate::features::binding_editor::{
     ActionOffer, GESTURE_BUTTON_ICON, PickFn, action_icon_path, action_rows_with,
     application_editor, command_editor, editor_section, gesture_direction_icon,
 };
-use crate::state::AppState;
+use crate::state::{AppState, TriggerSlot};
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{MenuRow, Toggle, control_button, control_input, toggle_row};
 use crate::ui::theme::{
@@ -58,11 +63,17 @@ pub(super) struct BindingInspectorData<'a> {
     pub extra_actions: &'a [Action],
     /// Catalog actions the picker leaves out.
     pub hidden_actions: &'a [Action],
+    pub click_action: &'a Action,
+    pub double_click_action: Option<&'a Action>,
+    pub hold_action: Option<&'a Action>,
+    pub wheel_hold_mode: Option<HeldWheel>,
+    pub debounce_ms: u32,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ActionPickerContext<'a> {
     pub open: bool,
+    pub trigger_slot: TriggerSlot,
     pub search: &'a Entity<InputState>,
     pub shortcut_input: &'a Entity<InputState>,
     pub application_input: &'a Entity<InputState>,
@@ -221,28 +232,86 @@ fn button_inspector(
         .cloned()
         .unwrap_or_else(|| default_binding_on(data.layout, button));
     let observer = picker.view.clone();
+    let slot = picker.trigger_slot;
+    let is_app = data.editing_app.is_some();
     let on_pick: PickFn = Rc::new(move |action, _window, cx| {
-        AppState::apply(cx, |state| state.commit_binding(button, action));
+        if is_app {
+            AppState::apply(cx, |state| state.commit_binding(button, action));
+        } else {
+            AppState::apply(cx, |state| {
+                state.commit_trigger_binding(button, slot, Some(action))
+            });
+        }
         observer.update(cx, |view, cx| {
             view.close_action_picker();
             cx.notify();
         });
     });
 
+    let primary_action = if is_app { &action } else { data.click_action };
+    let holds_wheel = data.wheel_hold.contains(&button);
+
     v_flex()
         .gap_3()
         .child(inspector_heading(
             tr!(button.translation_key()),
-            Some(button_status(button, &action, data, overridden)),
+            Some(button_status(button, primary_action, data, overridden)),
             pal,
         ))
-        .child(current_action_card(&action, picker, pal))
+        .when(is_app, |panel| {
+            panel.child(current_action_card(&action, picker, pal))
+        })
+        .when(!is_app, |panel| {
+            panel
+                .child(trigger_action_card(
+                    "inspector-current-action",
+                    tr!("actions.single_click"),
+                    TriggerSlot::Click,
+                    Some(data.click_action),
+                    picker,
+                    pal,
+                    None,
+                ))
+                .when(!holds_wheel, |panel| {
+                    let double_caption = if data.double_click_action.is_some() {
+                        tr!("actions.double_click")
+                    } else {
+                        tr!("actions.add_double_click")
+                    };
+                    let hold_caption = if data.hold_action.is_some() {
+                        tr!("actions.click_and_hold")
+                    } else {
+                        tr!("actions.add_click_and_hold")
+                    };
+                    panel
+                        .child(trigger_action_card(
+                            "inspector-double-click-action",
+                            double_caption,
+                            TriggerSlot::DoubleClick,
+                            data.double_click_action,
+                            picker,
+                            pal,
+                            data.double_click_action.map(|_| button),
+                        ))
+                        .child(trigger_action_card(
+                            "inspector-hold-action",
+                            hold_caption,
+                            TriggerSlot::Hold,
+                            data.hold_action,
+                            picker,
+                            pal,
+                            data.hold_action.map(|_| button),
+                        ))
+                        .child(debounce_control(button, data.debounce_ms, pal))
+                })
+        })
         .children(wheel_hold_section(
             button,
             data,
             overridden,
             picker.view,
             pal,
+            cx,
         ))
         .when(overridden, |panel| {
             let observer = picker.view.clone();
@@ -292,15 +361,29 @@ fn button_inspector(
                 .map(|press_force| force_sensing_row(press_force, pal)),
         )
         .when(picker.open, |panel| {
+            let active_action = if is_app {
+                Some(&action)
+            } else {
+                match picker.trigger_slot {
+                    TriggerSlot::Click => Some(data.click_action),
+                    TriggerSlot::DoubleClick => data.double_click_action,
+                    TriggerSlot::Hold => data.hold_action,
+                }
+            };
+            let (extra, release) = if !is_app && picker.trigger_slot == TriggerSlot::DoubleClick {
+                (&[][..], Release::None)
+            } else {
+                (data.extra_actions, Release::Delivered)
+            };
             panel.child(action_library(
                 "inspector-action",
-                Some(&action),
+                active_action,
                 picker,
                 ActionOffer {
-                    extra: data.extra_actions,
+                    extra,
                     hidden: data.hidden_actions,
                 },
-                Release::Delivered,
+                release,
                 &on_pick,
                 pal,
                 cx,
@@ -316,8 +399,10 @@ fn button_status(
     data: &BindingInspectorData<'_>,
     overridden: bool,
 ) -> gpui::SharedString {
-    let default =
-        *action == default_binding_on(data.layout, button) && !data.wheel_hold.contains(&button);
+    let default = *action == default_binding_on(data.layout, button)
+        && data.double_click_action.is_none()
+        && data.hold_action.is_none()
+        && !data.wheel_hold.contains(&button);
     match (data.editing_app, overridden, default) {
         (Some(app), true, _) => tr!("actions.overridden_in_app", app => app.to_string()),
         (Some(_), false, _) => tr!("profiles.inherited_from_default"),
@@ -335,12 +420,13 @@ fn wheel_hold_section(
     overridden: bool,
     view: &Entity<MouseModelView>,
     pal: Palette,
+    cx: &gpui::App,
 ) -> Option<gpui::AnyElement> {
     let enabled = data.wheel_hold.contains(&button);
     match data.editing_app {
-        None if button.supports_wheel_hold() && (data.virtual_thumbwheel || enabled) => {
-            Some(wheel_hold_row(button, enabled, view, pal).into_any_element())
-        }
+        None if button.supports_wheel_hold() && (data.virtual_thumbwheel || enabled) => Some(
+            wheel_hold_row(button, enabled, data.wheel_hold_mode, view, pal, cx).into_any_element(),
+        ),
         Some(app) if enabled && !overridden => Some(
             div()
                 .debug_selector(|| "inspector-wheel-hold-app-note".into())
@@ -356,10 +442,11 @@ fn wheel_hold_section(
     }
 }
 
-/// Back/Forward's wheel-hold switch. Shown only in the global profile: a
-/// per-app entry holds one action, so the mode is device-wide. Turning it
-/// off stays possible on a device that does not report raw wheel, so a
-/// binding carried over from another mouse can be removed.
+/// Back/Forward's wheel-hold switch and mode selector (`Side Scroll` vs
+/// `Zoom (Pinch)`). Shown only in the global profile: a per-app entry holds one
+/// action, so the mode is device-wide. Turning it off stays possible on a
+/// device that does not report raw wheel, so a binding carried over from
+/// another mouse can be removed.
 ///
 /// The gesture inspector offers it too. Turning it on there leaves gesture
 /// mode, stashing the direction map, so the selected direction goes back
@@ -367,27 +454,65 @@ fn wheel_hold_section(
 fn wheel_hold_row(
     button: ButtonId,
     enabled: bool,
+    mode: Option<HeldWheel>,
     view: &Entity<MouseModelView>,
     pal: Palette,
+    cx: &gpui::App,
 ) -> impl IntoElement {
     let observer = view.clone();
-    toggle_row(
-        "inspector-wheel-hold-row",
-        pal,
-        tr!("actions.hold_to_scroll_sideways"),
-        tr!("actions.hold_to_scroll_sideways_description"),
-        Toggle::new("inspector-wheel-hold-toggle")
-            .selected(enabled)
-            .on_change(move |enabled, _window, cx| {
-                AppState::apply(cx, |state| state.commit_wheel_hold(button, *enabled));
-                if *enabled {
-                    observer.update(cx, |view, cx| {
-                        view.select_gesture_direction(GestureDirection::Click);
-                        cx.notify();
-                    });
-                }
-            }),
-    )
+    let effective_mode = mode.unwrap_or(HeldWheel::HorizontalScroll);
+    let modes = [
+        (
+            "wheel-hold-mode-scroll",
+            HeldWheel::HorizontalScroll,
+            tr!("actions.side_scroll"),
+        ),
+        (
+            "wheel-hold-mode-zoom",
+            HeldWheel::Zoom,
+            tr!("actions.pinch_to_zoom"),
+        ),
+    ];
+    v_flex()
+        .gap_2()
+        .child(toggle_row(
+            "inspector-wheel-hold-row",
+            pal,
+            tr!("actions.hold_and_scroll"),
+            tr!("actions.hold_and_scroll_description"),
+            Toggle::new("inspector-wheel-hold-toggle")
+                .selected(enabled)
+                .on_change(move |enabled, _window, cx| {
+                    AppState::apply(cx, |state| state.commit_wheel_hold(button, *enabled));
+                    if *enabled {
+                        observer.update(cx, |view, cx| {
+                            view.select_gesture_direction(GestureDirection::Click);
+                            cx.notify();
+                        });
+                    }
+                }),
+        ))
+        .when(enabled, |panel| {
+            panel.child(
+                ButtonGroup::new("wheel-hold-mode")
+                    .w_full()
+                    .outline()
+                    .children(modes.into_iter().map(|(id, target, label)| {
+                        let selected = effective_mode == target;
+                        Button::new(id)
+                            .flex_1()
+                            .label(label)
+                            .selected(selected)
+                            .selected_segment(selected, cx)
+                            .debug_selector(move || id.into())
+                            .on_click(move |_, _, cx| {
+                                AppState::apply(cx, |state| {
+                                    state.commit_wheel_hold_mode(button, Some(target))
+                                });
+                            })
+                    })),
+            )
+        })
 }
 
 fn inherited_gesture_inspector(
@@ -480,7 +605,7 @@ fn gesture_inspector(
         .gap_3()
         .child(inspector_heading(
             tr!(button.translation_key()),
-            Some(tr!("actions.five_directions")),
+            Some(tr!("actions.gestures")),
             pal,
         ))
         .child(gesture_directions(
@@ -491,8 +616,9 @@ fn gesture_inspector(
             pal,
         ))
         .child(current_action_card(&current, picker, pal))
+        .child(debounce_control(button, data.debounce_ms, pal))
         .when(offer_wheel_hold, |panel| {
-            panel.child(wheel_hold_row(button, false, picker.view, pal))
+            panel.child(wheel_hold_row(button, false, None, picker.view, pal, cx))
         })
         .child(
             control_button("inspector-single-action")
@@ -937,6 +1063,245 @@ fn current_action_card(
     )
 }
 
+fn slot_icon(slot: TriggerSlot) -> Icon {
+    match slot {
+        TriggerSlot::Click => Icon::empty().path("action-icons/circle-dot.svg"),
+        TriggerSlot::DoubleClick => Icon::empty().path("action-icons/mouse-pointer-click.svg"),
+        TriggerSlot::Hold => Icon::empty().path("action-icons/clock.svg"),
+    }
+}
+
+fn trigger_action_card(
+    id: &'static str,
+    caption: gpui::SharedString,
+    slot: TriggerSlot,
+    action: Option<&Action>,
+    picker: ActionPickerContext<'_>,
+    pal: Palette,
+    clear_button: Option<ButtonId>,
+) -> impl IntoElement {
+    let is_open = picker.open && picker.trigger_slot == slot;
+    let is_opening = !is_open;
+    let view = picker.view.clone();
+    let base = BaseButton::new(id)
+        .debug_selector(move || id.to_string())
+        .aria_expanded(is_open)
+        .flex()
+        .rounded(pal.control_radius)
+        .border_1()
+        .border_color(if is_open {
+            rgb(ACCENT_BLUE).into()
+        } else {
+            pal.border
+        })
+        .bg(pal.control)
+        .p_3()
+        .cursor_pointer()
+        .pressable_fill(is_open, pal)
+        .focus_visible(move |card| card.focus_ring(pal))
+        .on_click(move |_, window, cx| {
+            view.update(cx, |model, cx| {
+                model.toggle_trigger_action_picker(slot, window, cx, is_opening);
+                cx.notify();
+            });
+        });
+
+    match action {
+        None => base
+            .accessibility_label(caption.clone())
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(slot_icon(slot).size_4().text_color(pal.text_muted))
+                    .child(
+                        div()
+                            .text_caption()
+                            .text_color(pal.text_muted)
+                            .child(caption),
+                    ),
+            )
+            .into_any_element(),
+        Some(act) => bound_trigger_card(
+            base,
+            id,
+            caption,
+            slot,
+            act,
+            is_open,
+            picker.view,
+            pal,
+            clear_button,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "card layout forwards id, caption, slot, action, state, and clear target"
+)]
+fn bound_trigger_card(
+    base: BaseButton,
+    id: &'static str,
+    caption: gpui::SharedString,
+    slot: TriggerSlot,
+    action: &Action,
+    is_open: bool,
+    view: &Entity<MouseModelView>,
+    pal: Palette,
+    clear_button: Option<ButtonId>,
+) -> gpui::AnyElement {
+    let label = localized_action_label(action);
+    let clear_view = view.clone();
+    let remove_label = tr!("common.remove_named_item", name => caption.to_string());
+    base.accessibility_label(label.clone())
+        .flex_col()
+        .items_stretch()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(slot_icon(slot).size_3p5().text_color(pal.text_muted))
+                        .child(
+                            div()
+                                .text_caption()
+                                .text_color(pal.text_muted)
+                                .child(caption),
+                        ),
+                )
+                .children(clear_button.map(|button| {
+                    BaseButton::new(format!("{id}-clear"))
+                        .debug_selector(move || format!("{id}-clear"))
+                        .accessibility_label(remove_label.clone())
+                        .cursor_pointer()
+                        .p_0p5()
+                        .rounded_full()
+                        .text_color(pal.text_muted)
+                        .hover(|style| style.text_color(pal.text_primary))
+                        .focus_visible(move |style| style.focus_ring(pal))
+                        .child(Icon::new(IconName::Close).size_3())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            AppState::apply(cx, |state| {
+                                state.commit_trigger_binding(button, slot, None)
+                            });
+                            clear_view.update(cx, |view, cx| {
+                                view.close_action_picker_for_slot(slot);
+                                cx.notify();
+                            });
+                        })
+                })),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path(action_icon_path(action))
+                                .size_4()
+                                .flex_none()
+                                .text_color(pal.text_muted),
+                        )
+                        .child(div().min_w_0().truncate().text_body().child(label)),
+                )
+                .child(
+                    svg()
+                        .path(if is_open {
+                            "action-icons/chevrons-up.svg"
+                        } else {
+                            "action-icons/chevrons-down.svg"
+                        })
+                        .size_3()
+                        .flex_none()
+                        .text_color(pal.text_muted),
+                ),
+        )
+        .into_any_element()
+}
+
+fn apply_debounce_step(button: ButtonId, target_ms: u32, cx: &mut gpui::App) {
+    let default_ms =
+        u32::try_from(openlogi_core::binding::DEFAULT_DOUBLE_CLICK_TIMEOUT.as_millis())
+            .unwrap_or(400);
+    AppState::apply(cx, |state| {
+        if target_ms == default_ms {
+            state.clear_button_debounce(button)
+        } else {
+            state.commit_button_debounce(button, target_ms)
+        }
+    });
+}
+
+fn debounce_control(button: ButtonId, debounce_ms: u32, pal: Palette) -> gpui::Div {
+    let can_dec = debounce_ms > 150;
+    let can_inc = debounce_ms < 1000;
+    let next_dec = debounce_ms.saturating_sub(50).max(150);
+    let next_inc = debounce_ms.saturating_add(50).min(1000);
+
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .px_3()
+        .py_2()
+        .rounded(pal.control_radius)
+        .border_1()
+        .border_color(pal.border)
+        .bg(pal.control)
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(pal.text_primary)
+                        .child(tr!("actions.debounce")),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(pal.text_muted)
+                        .child(format!("{debounce_ms} ms")),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Button::new("btn-debounce-dec")
+                        .debug_selector(|| "btn-debounce-dec".into())
+                        .xsmall()
+                        .label("-")
+                        .disabled(!can_dec)
+                        .on_click(move |_, _, cx| apply_debounce_step(button, next_dec, cx)),
+                )
+                .child(
+                    Button::new("btn-debounce-inc")
+                        .debug_selector(|| "btn-debounce-inc".into())
+                        .xsmall()
+                        .label("+")
+                        .disabled(!can_inc)
+                        .on_click(move |_, _, cx| apply_debounce_step(button, next_inc, cx)),
+                ),
+        )
+}
+
 fn gesture_summary_card(picker: ActionPickerContext<'_>, pal: Palette) -> impl IntoElement {
     selection_card(
         "inspector-current-gesture-summary",
@@ -1301,6 +1666,8 @@ mod tests {
         gesture_maps: &'a BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
         wheel_hold: &'a BTreeSet<ButtonId>,
     ) -> BindingInspectorData<'a> {
+        static DEFAULT_ACTION: std::sync::LazyLock<Action> =
+            std::sync::LazyLock::new(|| default_binding(ButtonId::Back));
         BindingInspectorData {
             selected: None,
             bindings,
@@ -1314,6 +1681,11 @@ mod tests {
             editing_app: None,
             overridden: None,
             press_force: None,
+            click_action: &DEFAULT_ACTION,
+            double_click_action: None,
+            hold_action: None,
+            wheel_hold_mode: None,
+            debounce_ms: 400,
         }
     }
 

@@ -563,6 +563,7 @@ fn a_selected_gesture_can_render_in_the_binding_inspector(cx: &mut TestAppContex
         )]);
         let bindings = BTreeMap::new();
         let entity = cx.entity();
+        let default_action = default_binding(ButtonId::MiddleClick);
 
         binding_inspector(
             BindingInspectorData {
@@ -578,9 +579,15 @@ fn a_selected_gesture_can_render_in_the_binding_inspector(cx: &mut TestAppContex
                 press_force: None,
                 extra_actions: &[],
                 hidden_actions: &[],
+                click_action: &default_action,
+                double_click_action: None,
+                hold_action: None,
+                wheel_hold_mode: None,
+                debounce_ms: 400,
             },
             ActionPickerContext {
                 open: true,
+                trigger_slot: TriggerSlot::Click,
                 search: &view.action_search,
                 shortcut_input: &view.custom_shortcut_input,
                 application_input: &view.custom_application_input,
@@ -1588,6 +1595,149 @@ fn thumbwheel_picker_reaches_its_last_action_in_a_scaled_minimum_window(cx: &mut
         row.top() >= px(0.) && row.bottom() <= window_h,
         "the last action {selector} at {row:?} must scroll into the {window_h:?} window"
     );
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn multi_click_and_debounce_controls_commit_and_clear_via_inspector(cx: &mut TestAppContext) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let (view, cx) = wheel_hold_view(cx, true, Config::ephemeral(), ButtonId::Forward);
+    cx.simulate_resize(size(px(1200.), px(4000.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(cx.debug_bounds("inspector-current-action").is_some());
+    assert!(cx.debug_bounds("inspector-double-click-action").is_some());
+    assert!(cx.debug_bounds("inspector-hold-action").is_some());
+    assert!(cx.debug_bounds("btn-debounce-inc").is_some());
+
+    // Bind Double Click to Copy.
+    click_picker_control(cx, "inspector-double-click-action");
+    click_picker_control(cx, "inspector-action-Copy");
+    cx.update(|_, cx| {
+        let state = AppState::try_read(cx).unwrap();
+        let (click, double, _, hold) = state.button_triggers(ButtonId::Forward);
+        assert_eq!(click, default_binding(ButtonId::Forward));
+        assert_eq!(double, Some(Action::Copy));
+        assert_eq!(hold, None);
+    });
+
+    // Bind Hold to Paste.
+    click_picker_control(cx, "inspector-hold-action");
+    click_picker_control(cx, "inspector-action-Paste");
+    cx.update(|_, cx| {
+        let state = AppState::try_read(cx).unwrap();
+        let (_, double, _, hold) = state.button_triggers(ButtonId::Forward);
+        assert_eq!(double, Some(Action::Copy));
+        assert_eq!(hold, Some(Action::Paste));
+    });
+
+    // Adjust per-button debounce via +/- buttons.
+    click_picker_control(cx, "btn-debounce-inc");
+    cx.update(|_, cx| {
+        assert_eq!(
+            AppState::try_read(cx)
+                .unwrap()
+                .button_debounce_ms(ButtonId::Forward),
+            450
+        );
+    });
+    click_picker_control(cx, "btn-debounce-dec");
+    cx.update(|_, cx| {
+        assert_eq!(
+            AppState::try_read(cx)
+                .unwrap()
+                .button_debounce_ms(ButtonId::Forward),
+            400
+        );
+    });
+
+    // Clear Double Click, then Hold.
+    click_picker_control(cx, "inspector-double-click-action-clear");
+    cx.update(|_, cx| {
+        let (_, double, _, hold) = AppState::try_read(cx)
+            .unwrap()
+            .button_triggers(ButtonId::Forward);
+        assert_eq!(double, None);
+        assert_eq!(hold, Some(Action::Paste));
+    });
+    click_picker_control(cx, "inspector-hold-action-clear");
+    cx.update(|_, cx| {
+        let (_, double, _, hold) = AppState::try_read(cx)
+            .unwrap()
+            .button_triggers(ButtonId::Forward);
+        assert_eq!(double, None);
+        assert_eq!(hold, None);
+    });
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn wheel_hold_mode_selector_switches_between_side_scroll_and_zoom(cx: &mut TestAppContext) {
+    use openlogi_core::binding::HeldWheel;
+
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let (view, cx) = wheel_hold_view(cx, true, Config::ephemeral(), ButtonId::Back);
+
+    assert!(cx.debug_bounds("wheel-hold-mode-zoom").is_none());
+    click_picker_control(cx, "inspector-wheel-hold-row-control");
+    assert!(holds_the_wheel(cx, ButtonId::Back));
+    assert!(cx.debug_bounds("wheel-hold-mode-zoom").is_some());
+    assert!(cx.debug_bounds("wheel-hold-mode-scroll").is_some());
+    assert!(cx.debug_bounds("inspector-double-click-action").is_none());
+    assert!(cx.debug_bounds("inspector-hold-action").is_none());
+
+    click_picker_control(cx, "wheel-hold-mode-zoom");
+    cx.update(|_, cx| {
+        assert_eq!(
+            AppState::try_read(cx)
+                .unwrap()
+                .button_wheel_hold_mode(ButtonId::Back),
+            Some(HeldWheel::Zoom)
+        );
+    });
+
+    click_picker_control(cx, "wheel-hold-mode-scroll");
+    cx.update(|_, cx| {
+        assert_eq!(
+            AppState::try_read(cx)
+                .unwrap()
+                .button_wheel_hold_mode(ButtonId::Back),
+            Some(HeldWheel::HorizontalScroll)
+        );
+    });
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn gesture_inspector_exposes_debounce_control(cx: &mut TestAppContext) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let mut config = Config::ephemeral();
+    config.set_gesture_mode(crate::state::tests::KNOWN_MOUSE_KEY, ButtonId::Back, true);
+    let (view, cx) = wheel_hold_view(cx, true, config, ButtonId::Back);
+
+    assert!(in_gesture_mode(cx, ButtonId::Back));
+    assert!(cx.debug_bounds("btn-debounce-inc").is_some());
+    click_picker_control(cx, "btn-debounce-inc");
+    cx.update(|_, cx| {
+        assert_eq!(
+            AppState::try_read(cx)
+                .unwrap()
+                .button_debounce_ms(ButtonId::Back),
+            450
+        );
+    });
 
     drop(view);
     cx.update(|window, _| window.remove_window());

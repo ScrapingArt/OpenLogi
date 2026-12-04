@@ -81,7 +81,7 @@ mod action_ring;
 mod agent;
 mod backlight;
 mod bindings;
-pub use bindings::BindingLayer;
+pub use bindings::{BindingLayer, TriggerSlot};
 mod camera;
 mod config;
 mod device_key;

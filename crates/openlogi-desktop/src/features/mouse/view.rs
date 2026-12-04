@@ -15,7 +15,10 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     v_flex,
 };
-use openlogi_core::binding::{Action, ButtonId, GamingLayout, GestureDirection};
+use openlogi_core::binding::{
+    Action, ButtonId, DEFAULT_DOUBLE_CLICK_TIMEOUT, GamingLayout, GestureDirection, HeldWheel,
+    default_binding_on,
+};
 
 use super::editor_mode::{EditorMode, PickerDrafts};
 use super::force_sensing::{ForceSensingFacts, ForceSensingSlider, PressForce};
@@ -34,7 +37,7 @@ use crate::features::binding_editor::{Recording, RecordsShortcut, ShortcutRecord
 use crate::features::keyboard::editors::{PowerUserKind, text_editor_placeholder};
 use crate::features::profiles::{profile_canvas_status, profile_name};
 use crate::services::assets::{GlowGeometry, ResolvedAsset};
-use crate::state::{AppState, BindingLayer, DeviceKey, DeviceRecord, StateEvent};
+use crate::state::{AppState, BindingLayer, DeviceKey, DeviceRecord, StateEvent, TriggerSlot};
 use crate::ui::theme::{self, ACCENT_BLUE};
 
 const SIDE_GAP: f32 = 24.;
@@ -306,6 +309,19 @@ impl MouseModelView {
         self.mode = mem::take(&mut self.mode).close_picker();
     }
 
+    /// Close the action picker if it is currently open for `slot`. Callers
+    /// must `cx.notify()`.
+    pub(super) fn close_action_picker_for_slot(&mut self, slot: TriggerSlot) {
+        if self
+            .mode
+            .selection()
+            .map(super::editor_mode::Selection::trigger_slot)
+            == Some(slot)
+        {
+            self.close_action_picker();
+        }
+    }
+
     /// Open or close the selection's action picker. On the thumb wheel that
     /// picker is the capacitive tap, not the rotation preset.
     pub(super) fn toggle_action_picker(
@@ -315,6 +331,23 @@ impl MouseModelView {
         opening: bool,
     ) {
         if opening {
+            self.open_action_picker(window, cx);
+        } else {
+            self.close_action_picker();
+        }
+    }
+
+    /// Open or close the button's action picker for a specific trigger slot
+    /// (`Click`, `DoubleClick`, `Hold`). Callers must `cx.notify()`.
+    pub(super) fn toggle_trigger_action_picker(
+        &mut self,
+        slot: TriggerSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        opening: bool,
+    ) {
+        if opening {
+            self.mode = mem::take(&mut self.mode).select_trigger_slot(slot);
             self.open_action_picker(window, cx);
         } else {
             self.close_action_picker();
@@ -378,6 +411,10 @@ impl MouseModelView {
         } = drafts.unwrap_or_default();
         ActionPickerContext {
             open: self.mode.tap_disclosed(),
+            trigger_slot: self.mode.selection().map_or(
+                TriggerSlot::Click,
+                super::editor_mode::Selection::trigger_slot,
+            ),
             search: &self.action_search,
             shortcut_input: &self.custom_shortcut_input,
             application_input: &self.custom_application_input,
@@ -489,6 +526,58 @@ impl MouseModelView {
             window,
             cx,
         );
+    }
+
+    /// Read the active button's multi-click triggers, wheel-hold mode, and
+    /// debounce window for the inspector, falling back to defaults when no
+    /// button is selected or `AppState` is absent.
+    fn selected_button_inspector_details(
+        &self,
+        layout: Option<&'static GamingLayout>,
+        cx: &App,
+    ) -> (
+        Action,
+        Option<Action>,
+        Option<Action>,
+        Option<HeldWheel>,
+        u32,
+    ) {
+        let default_debounce_ms =
+            u32::try_from(DEFAULT_DOUBLE_CLICK_TIMEOUT.as_millis()).unwrap_or(400);
+        let Some((button, _)) = self
+            .mode
+            .selection()
+            .and_then(super::editor_mode::Selection::button)
+        else {
+            return (
+                default_binding_on(layout, ButtonId::MiddleClick),
+                None,
+                None,
+                None,
+                default_debounce_ms,
+            );
+        };
+        AppState::try_read(cx).map_or_else(
+            || {
+                (
+                    default_binding_on(layout, button),
+                    None,
+                    None,
+                    None,
+                    default_debounce_ms,
+                )
+            },
+            |state| {
+                let (click, double, _triple, hold) = state.button_triggers(button);
+                (
+                    click,
+                    double,
+                    hold,
+                    state.button_wheel_hold_mode(button),
+                    state.button_debounce_ms(button),
+                )
+            },
+        )
     }
 
     /// Follow a device change, then keep a selected haptic panel's
@@ -623,6 +712,9 @@ impl Render for MouseModelView {
             .child(hotspots_layer);
         let canvas = model_canvas(model_band, canvas_w, canvas_h, mouse_top, mouse_h);
 
+        let (click_action, double_click_action, hold_action, wheel_hold_mode, debounce_ms) =
+            self.selected_button_inspector_details(layout, cx);
+
         let inspector = binding_inspector(
             BindingInspectorData {
                 selected: self.mode.selection(),
@@ -637,6 +729,11 @@ impl Render for MouseModelView {
                 press_force: PressForce::of(force_sensing.as_ref(), self.press_force()),
                 extra_actions,
                 hidden_actions,
+                click_action: &click_action,
+                double_click_action: double_click_action.as_ref(),
+                hold_action: hold_action.as_ref(),
+                wheel_hold_mode,
+                debounce_ms,
             },
             self.action_picker_context(&view),
             cx,
