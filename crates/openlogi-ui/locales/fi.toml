@@ -54,6 +54,7 @@ previous = "Edellinen"
 next = "Seuraava"
 enable = "Ota käyttöön"
 not_now = "Ei nyt"
+browse = "Browse…"
 
 [app]
 open_openlogi = "Avaa OpenLogi"

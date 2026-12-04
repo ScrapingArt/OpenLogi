@@ -54,6 +54,7 @@ previous = "Vorige"
 next = "Volgende"
 enable = "Inschakelen"
 not_now = "Niet nu"
+browse = "Browse…"
 
 [app]
 open_openlogi = "OpenLogi openen"

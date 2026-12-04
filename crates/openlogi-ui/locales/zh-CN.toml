@@ -54,6 +54,7 @@ previous = "上一个"
 next = "下一个"
 enable = "启用"
 not_now = "暂不"
+browse = "Browse…"
 
 [app]
 open_openlogi = "打开 OpenLogi"

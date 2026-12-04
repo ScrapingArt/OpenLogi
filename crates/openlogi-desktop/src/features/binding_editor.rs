@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use openlogi_core::binding::{Action, ApplicationTarget, Category, GestureDirection};
 
 pub(crate) use self::shortcut_recorder::{Recording, RecordsShortcut, ShortcutRecorder};
+use crate::platform::file_picker::prompt_for_application_or_folder;
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{MenuRow, control_input};
 use crate::ui::section::section_label;
@@ -272,6 +273,40 @@ pub(crate) fn editor_scroll_list(
             .children(rows))
 }
 
+/// Shared Browse button that opens the application/folder picker, updates
+/// `input`, and invokes `on_pick` with the chosen [`Action::OpenApplication`].
+pub(crate) fn browse_application_button(
+    id: impl Into<gpui::ElementId>,
+    debug_selector: String,
+    input: Entity<InputState>,
+    on_pick: PickFn,
+) -> Button {
+    Button::new(id)
+        .debug_selector(move || debug_selector.clone())
+        .compact()
+        .label(tr!("common.browse"))
+        .on_click(move |_, window, cx| {
+            let rx = prompt_for_application_or_folder(cx);
+            let input = input.clone();
+            let on_pick = on_pick.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    if let Ok(Some(path)) = rx.await {
+                        let path_str = path.to_string_lossy().to_string();
+                        if let Ok(target) = ApplicationTarget::new(path_str.clone(), "") {
+                            let _ = cx.update(|window, cx| {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(path_str, window, cx);
+                                });
+                                (on_pick)(Action::OpenApplication(target), window, cx);
+                            });
+                        }
+                    }
+                })
+                .detach();
+        })
+}
+
 /// A single-field "Open Application or Folder" editor, matching the Action
 /// Ring editor's `path_editor`. Shared by the mouse inspector and the keyboard
 /// key panel: `on_pick` receives the validated target, `on_invalid` runs when
@@ -284,6 +319,12 @@ pub(crate) fn application_editor(
     on_pick: &PickFn,
     pal: Palette,
 ) -> impl IntoElement {
+    let browse = browse_application_button(
+        format!("{id_prefix}-custom-application-browse"),
+        format!("{id_prefix}-custom-application-browse"),
+        input.clone(),
+        on_pick.clone(),
+    );
     let on_pick = on_pick.clone();
     add_field_editor(
         id_prefix,
@@ -291,6 +332,7 @@ pub(crate) fn application_editor(
         tr!("action_ring.open_application_or_folder"),
         input,
         invalid,
+        Some(browse),
         move |path, window, cx| match ApplicationTarget::new(path, "") {
             Ok(target) => (on_pick)(Action::OpenApplication(target), window, cx),
             Err(_) => (on_invalid)(cx),
@@ -318,6 +360,7 @@ pub(crate) fn command_editor(
         tr!("actions.run_shell_command_heading"),
         input,
         invalid,
+        None,
         move |command, window, cx| match run_command_action(command) {
             Some(action) => (on_pick)(action, window, cx),
             None => (on_invalid)(cx),
@@ -336,16 +379,21 @@ fn run_command_action(command: String) -> Option<Action> {
     }
 }
 
-/// The heading, text field, Add button and inline error every single-field
-/// custom-action editor shares. `on_add` receives the field's text when Add
-/// is pressed. `field` names the debug selectors
+/// The heading, text field, optional extra button, Add button and inline error
+/// every single-field custom-action editor shares. `on_add` receives the field's
+/// text when Add is pressed. `field` names the debug selectors
 /// `{id_prefix}-custom-{field}-input`, `-add` and `-error`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared layout helper for custom field editors with optional Browse button"
+)]
 fn add_field_editor(
     id_prefix: &'static str,
     field: &'static str,
     heading: gpui::SharedString,
     input: &Entity<InputState>,
     invalid: bool,
+    extra_button: Option<Button>,
     on_add: impl Fn(String, &mut Window, &mut App) + 'static,
     pal: Palette,
 ) -> impl IntoElement {
@@ -363,6 +411,7 @@ fn add_field_editor(
                         .debug_selector(move || format!("{id_prefix}-custom-{field}-input"))
                         .child(control_input(input).cleanable(true)),
                 )
+                .when_some(extra_button, ParentElement::child)
                 .child(
                     Button::new(format!("{id_prefix}-custom-{field}-add"))
                         .debug_selector(move || format!("{id_prefix}-custom-{field}-add"))

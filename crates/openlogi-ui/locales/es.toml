@@ -54,6 +54,7 @@ previous = "Anterior"
 next = "Siguiente"
 enable = "Activar"
 not_now = "Ahora no"
+browse = "Browse…"
 
 [app]
 open_openlogi = "Abrir OpenLogi"

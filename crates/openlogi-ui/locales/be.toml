@@ -54,6 +54,7 @@ previous = "Папярэдняе"
 next = "Наступнае"
 enable = "Уключыць"
 not_now = "Не зараз"
+browse = "Browse…"
 
 [app]
 open_openlogi = "Адкрыць OpenLogi"

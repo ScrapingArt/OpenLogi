@@ -54,6 +54,7 @@ previous = "Προηγούμενο"
 next = "Επόμενο"
 enable = "Ενεργοποίηση"
 not_now = "Όχι τώρα"
+browse = "Browse…"
 
 [app]
 open_openlogi = "Άνοιγμα του OpenLogi"

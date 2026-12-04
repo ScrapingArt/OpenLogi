@@ -54,6 +54,7 @@ previous = "Předchozí"
 next = "Další"
 enable = "Povolit"
 not_now = "Teď ne"
+browse = "Browse…"
 
 [app]
 open_openlogi = "Otevřít OpenLogi"

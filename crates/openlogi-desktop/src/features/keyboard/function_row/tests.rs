@@ -1191,6 +1191,89 @@ fn open_application_editor_binds_the_selected_key(cx: &mut gpui::TestAppContext)
 }
 
 #[gpui::test]
+fn application_editor_browse_commits_selected_path_and_cancel_preserves_input(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::services::i18n::LOCALE_LOCK;
+    use gpui::{Modifiers, VisualTestContext};
+    use openlogi_core::binding::ApplicationTarget;
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        redraw(cx);
+    }
+    fn f1_binding(cx: &mut VisualTestContext, trigger: &KeyTarget) -> Option<Action> {
+        cx.update(|_, cx| bound_action(AppState::try_read(cx).unwrap(), trigger))
+    }
+
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let (view, cx) = keys_tab(cx);
+    let f1 = key_slots(None, None)[1].target.clone();
+    view.update(cx, |view, cx| {
+        view.select_key(Some(1), cx);
+        view.open_editor(PowerUserKind::OpenApplication, cx);
+    });
+    redraw(cx);
+
+    assert!(
+        cx.debug_bounds("key-editor-custom-application-browse")
+            .is_some()
+    );
+
+    // 1. Cancelling prompt preserves typed input.
+    click(cx, "key-editor-custom-application-input");
+    cx.simulate_input("/Applications/Notes.app");
+    click(cx, "key-editor-custom-application-browse");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files);
+        assert!(options.directories);
+        assert!(!options.multiple);
+        None
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.active_editor_kind(),
+            Some(PowerUserKind::OpenApplication)
+        );
+        assert_eq!(
+            view.text_state().expect("editor input").read(cx).value(),
+            "/Applications/Notes.app"
+        );
+    });
+    assert_eq!(f1_binding(cx, &f1), None);
+
+    // 2. Selecting an application commits OpenApplication and closes the editor.
+    click(cx, "key-editor-custom-application-browse");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files);
+        assert!(options.directories);
+        assert!(!options.multiple);
+        Some(vec![std::path::PathBuf::from("/Applications/Safari.app")])
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    let expected = Action::OpenApplication(
+        ApplicationTarget::new("/Applications/Safari.app", "").expect("non-empty path"),
+    );
+    assert_eq!(f1_binding(cx, &f1), Some(expected));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.active_editor_kind(), None);
+    });
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 fn custom_shortcut_editor_binds_the_selected_key(cx: &mut gpui::TestAppContext) {
     use crate::services::i18n::LOCALE_LOCK;
     use gpui::{Modifiers, VisualTestContext};

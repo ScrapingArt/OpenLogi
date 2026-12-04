@@ -54,6 +54,7 @@ previous = "Önceki"
 next = "Sonraki"
 enable = "Etkinleştir"
 not_now = "Şimdi değil"
+browse = "Browse…"
 
 [app]
 open_openlogi = "OpenLogi'yi aç"
