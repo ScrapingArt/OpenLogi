@@ -44,7 +44,7 @@ use tracing::{debug, info, warn};
 use crate::action_ring::ActionRingSessionSpec;
 use crate::capture_plan::{
     CapturePublication, PlanDevice, SharedCapturePlans, buttons_unlike_focus,
-    hidpp_side_gesture_maps_for, plan_for_device, shift_bindings_for,
+    hidpp_side_gesture_maps_for, plan_for_device, resolve_button_debounce, shift_bindings_for,
 };
 use crate::flow::{FlowController, InventoryDevice};
 use crate::hardware::{
@@ -1074,18 +1074,9 @@ impl Orchestrator {
         let shift_bindings = key.map_or_else(Default::default, |key| {
             shift_bindings_for(&self.config, key)
         });
-        let mut button_debounce = BTreeMap::new();
-        if let Some(key) = key {
-            for button in ButtonId::ALL {
-                if let Some(ms) = self.config.button_debounce_ms(key, button) {
-                    button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
-                } else if let Some(Binding::MultiClick(mc)) = bindings.get(&button)
-                    && let Some(ms) = mc.debounce_ms()
-                {
-                    button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
-                }
-            }
-        }
+        let button_debounce = key.map_or_else(BTreeMap::new, |key| {
+            resolve_button_debounce(&self.config, key, &bindings)
+        });
         HookMaps {
             bindings,
             gestures,

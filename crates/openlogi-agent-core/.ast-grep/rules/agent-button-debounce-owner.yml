@@ -1,0 +1,27 @@
+# Owner: capture_plan::resolve_button_debounce resolves per-button
+# double-click debounce windows from DeviceConfig and MultiClickBinding.
+id: agent-button-debounce-owner
+language: rust
+severity: error
+message: Resolve per-button debounce windows through capture_plan::resolve_button_debounce instead of reading Config::button_debounce_ms directly.
+note: |
+  The capture plan and OS-hook map builders must share the same per-button
+  debounce precedence. See "Single source of truth" in AGENTS.md.
+files:
+  - crates/openlogi-agent-core/src/**/*.rs
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**"
+rule:
+  all:
+    - kind: call_expression
+    - has:
+        field: function
+        regex: 'button_debounce_ms$'
+    - not:
+        inside:
+          kind: function_item
+          stopBy: end
+          has:
+            field: name
+            regex: '^resolve_button_debounce$'

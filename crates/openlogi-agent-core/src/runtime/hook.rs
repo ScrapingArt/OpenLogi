@@ -90,11 +90,21 @@ impl HookMaps {
     /// The binding for `id` and whether it is a gesture button, honouring a
     /// held G-Shift layer.
     fn press_binding(&self, id: ButtonId) -> (Option<Binding>, bool) {
+        let debounce = self.button_debounce.get(&id).copied();
         if let Some(binding) = self.shift_binding(id) {
-            return (Some(binding.clone()), false);
+            return (
+                Some(crate::capture_plan::apply_button_debounce(
+                    binding.clone(),
+                    debounce,
+                )),
+                false,
+            );
         }
         (
-            self.bindings.get(&id).cloned(),
+            self.bindings
+                .get(&id)
+                .cloned()
+                .map(|binding| crate::capture_plan::apply_button_debounce(binding, debounce)),
             self.gestures.contains_key(&id),
         )
     }
@@ -1077,7 +1087,13 @@ fn handle_scroll_with(
         dispatcher.try_wheel_while_pressed(&press);
         return match wheel_mode {
             HeldWheel::Zoom => {
-                emit_magnification(delta.y() * 0.05);
+                let notches = match delta {
+                    ScrollDelta::WheelTicks { y, .. } => y,
+                    ScrollDelta::Pixels { y, .. } => {
+                        y / openlogi_core::scroll::WHEEL_PIXELS_PER_NOTCH
+                    }
+                };
+                emit_magnification(notches * 0.05);
                 EventDisposition::Suppress
             }
             HeldWheel::HorizontalScroll => {

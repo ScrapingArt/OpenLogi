@@ -275,6 +275,51 @@ fn synchronize_generation(
     }
 }
 
+fn prepare_multi_click_press(
+    state: &mut ButtonState,
+    mut press: ActivePress,
+    now: Instant,
+    allow_hold: bool,
+    emit: &mut impl FnMut(ButtonRuntimeEvent),
+) -> ActivePress {
+    if let Some((expired, action)) = state.settle_expired_multi_click(&press.token.key, now) {
+        emit(ButtonRuntimeEvent::Triggered {
+            press: expired.clone(),
+            action,
+        });
+        emit(ButtonRuntimeEvent::Ended {
+            press: expired,
+            reason: EndReason::Released,
+        });
+    }
+    if let Some(existing) = state.take_awaiting_multi_click(&press.token.key, &press, now)
+        && let Some(binding) = existing.multi_click_binding().cloned()
+    {
+        let next_count = existing.multi_click_count().saturating_add(1);
+        let hold_deadline = allow_hold
+            .then(|| binding.hold())
+            .flatten()
+            .map(|_| now + openlogi_core::binding::LONG_PRESS_THRESHOLD);
+        emit(ButtonRuntimeEvent::Ended {
+            press: existing,
+            reason: EndReason::Released,
+        });
+        return ActivePress {
+            token: press.token,
+            behavior: PressBehavior::MultiClickPending {
+                binding,
+                count: next_count,
+                hold_deadline,
+            },
+            target: press.target,
+        };
+    }
+    if !allow_hold {
+        press.behavior.clear_hold_deadline();
+    }
+    press
+}
+
 pub(super) fn process_input(
     state: &mut ButtonState,
     input: ButtonInput,
@@ -282,26 +327,7 @@ pub(super) fn process_input(
 ) {
     match input {
         ButtonInput::Down(press) => {
-            let new_press = if let Some(existing) =
-                state.take_awaiting_multi_click(&press.token.key)
-                && let Some(binding) = existing.multi_click_binding().cloned()
-            {
-                let next_count = existing.multi_click_count().saturating_add(1);
-                let hold_deadline = binding
-                    .hold()
-                    .map(|_| Instant::now() + openlogi_core::binding::LONG_PRESS_THRESHOLD);
-                ActivePress {
-                    token: press.token.clone(),
-                    behavior: PressBehavior::MultiClickPending {
-                        binding,
-                        count: next_count,
-                        hold_deadline,
-                    },
-                    target: press.target,
-                }
-            } else {
-                press
-            };
+            let new_press = prepare_multi_click_press(state, press, Instant::now(), true, emit);
             if let Some(stale) = state.press(new_press.clone()) {
                 emit(ButtonRuntimeEvent::Ended {
                     press: stale,
@@ -311,28 +337,36 @@ pub(super) fn process_input(
             emit(ButtonRuntimeEvent::Started(new_press));
         }
         ButtonInput::Up { key, released_at } => {
+            if state.is_awaiting_multi_click(&key) {
+                return;
+            }
             if let Some(mut press) = state.release(&key) {
-                if handle_multi_click_up(state, &press, released_at, emit) {
-                    return;
-                }
                 if let Some(action) = press.fire_long(released_at) {
                     emit(ButtonRuntimeEvent::Triggered {
                         press: press.clone(),
                         action,
                     });
                 }
+                if handle_multi_click_up(state, &press, released_at, emit) {
+                    return;
+                }
                 emit_released(press, emit);
             }
         }
         ButtonInput::Pulse(press) => {
-            if let Some(stale) = state.press(press.clone()) {
+            let now = Instant::now();
+            let new_press = prepare_multi_click_press(state, press, now, false, emit);
+            if let Some(stale) = state.press(new_press.clone()) {
                 emit(ButtonRuntimeEvent::Ended {
                     press: stale,
                     reason: EndReason::Canceled(CancelReason::RepeatedDown),
                 });
             }
-            emit(ButtonRuntimeEvent::Started(press.clone()));
-            if let Some(press) = state.release(&press.token.key) {
+            emit(ButtonRuntimeEvent::Started(new_press.clone()));
+            if let Some(press) = state.release(&new_press.token.key) {
+                if handle_multi_click_up(state, &press, now, emit) {
+                    return;
+                }
                 emit_released(press, emit);
             }
         }

@@ -1886,6 +1886,19 @@ fn hook_wheel_hold_zoom_suppresses_click_and_emits_magnification() {
     assert_eq!(disp, EventDisposition::Suppress);
     assert_eq!(zoom_deltas, vec![0.1]);
 
+    let mut pixel_zoom_deltas = Vec::new();
+    let pixel_disp = handle_scroll_with(
+        ScrollDelta::pixels(0.0, openlogi_core::scroll::WHEEL_PIXELS_PER_NOTCH * 2.0),
+        false,
+        Some(&mouse),
+        &hooks,
+        &dispatcher,
+        &scroll_runtime.input(),
+        |delta| pixel_zoom_deltas.push(delta),
+    );
+    assert_eq!(pixel_disp, EventDisposition::Suppress);
+    assert!((pixel_zoom_deltas[0] - 0.1).abs() < 1e-9);
+
     assert_eq!(
         handle_button_with(
             ButtonId::Back,
@@ -1915,4 +1928,24 @@ fn hook_wheel_hold_zoom_suppresses_click_and_emits_magnification() {
         triggered.is_empty(),
         "wheel zoom while holding must suppress click action, got {triggered:?}"
     );
+}
+
+#[test]
+fn hook_maps_press_binding_applies_device_button_debounce_to_multi_click() {
+    use openlogi_core::binding::MultiClickBinding;
+
+    let maps = HookMaps {
+        bindings: BTreeMap::from([(
+            ButtonId::Back,
+            Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste)),
+        )]),
+        button_debounce: BTreeMap::from([(ButtonId::Back, Duration::from_millis(180))]),
+        ..HookMaps::default()
+    };
+    let (binding, is_gesture) = maps.press_binding(ButtonId::Back);
+    assert!(!is_gesture);
+    let Some(Binding::MultiClick(mc)) = binding else {
+        panic!("expected MultiClick binding");
+    };
+    assert_eq!(mc.debounce(), Duration::from_millis(180));
 }

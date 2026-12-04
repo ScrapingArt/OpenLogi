@@ -191,13 +191,13 @@ impl InputDispatcher {
     /// `button`'s binding, from the G-Shift layer while G-Shift is held, and
     /// the pointer identity that the press carries. A gesture source has no
     /// binding: its click/swipe map owns the press.
-    fn binding_for<'p>(
+    fn binding_for(
         &self,
         session: &HidppSessionId,
-        plan: &'p DispatchPlan,
+        plan: &DispatchPlan,
         button: ButtonId,
         is_gesture: bool,
-    ) -> (Option<&'p Binding>, Option<PointerPress>) {
+    ) -> (Option<Binding>, Option<PointerPress>) {
         let shifted = !is_gesture && self.shift_held.active(session);
         let pointer = plan.pointer.as_ref().map(|pointer| {
             if shift_binding(plan, button, shifted).is_some() {
@@ -208,7 +208,14 @@ impl InputDispatcher {
         });
         let binding = (!is_gesture)
             .then(|| press_binding(plan, button, shifted))
-            .flatten();
+            .flatten()
+            .cloned()
+            .map(|binding| {
+                crate::capture_plan::apply_button_debounce(
+                    binding,
+                    plan.button_debounce.get(&button).copied(),
+                )
+            });
         (binding, pointer)
     }
 
@@ -250,16 +257,19 @@ impl InputDispatcher {
                 let is_gesture = plan.gesture_bindings.contains_key(&button)
                     || plan.side_gesture_bindings.contains_key(&button);
                 let (binding, pointer) = self.binding_for(session, plan, button, is_gesture);
-                let tracks_hold = is_gesture || binding.is_some_and(Binding::is_wheel_hold);
-                if let Some(binding) = binding {
+                let tracks_hold =
+                    is_gesture || binding.as_ref().is_some_and(Binding::is_wheel_hold);
+                if let Some(binding) = &binding {
                     debug!(key, ?button, action = %binding.click_action().label(), "HID++ button → binding");
                 } else {
                     debug!(key, ?button, "HID++ button with no binding — ignored");
                 }
-                let press = self
-                    .outputs
-                    .actions
-                    .try_hidpp_button_down(session, button, binding, pointer);
+                let press = self.outputs.actions.try_hidpp_button_down(
+                    session,
+                    button,
+                    binding.as_ref(),
+                    pointer,
+                );
                 if tracks_hold {
                     if let Some(press) = press {
                         self.held_presses.start(session, button, press);
@@ -319,11 +329,21 @@ impl InputDispatcher {
         if let Some(p) = &pending {
             p.task.abort();
         }
+        let has_double_click = binds_explicitly(plan, button, GestureDirection::DoubleClick);
+        let has_click = binds_explicitly(plan, button, GestureDirection::Click);
         // A finished task already fired its single click (`second_down` stays
         // false because ButtonDown pruned it); only an active pending click
-        // aborted on the 2nd press promotes to DoubleClick.
-        if direction == GestureDirection::Click && pending.is_some_and(|p| p.second_down) {
+        // aborted on the 2nd press promotes to DoubleClick. Conversely, if
+        // CaptureAccum's fixed 400 ms window reported DoubleClick after a
+        // shorter custom `button_debounce` already expired, demote back to Click.
+        if direction == GestureDirection::Click && pending.as_ref().is_some_and(|p| p.second_down) {
             direction = GestureDirection::DoubleClick;
+        } else if direction == GestureDirection::DoubleClick
+            && has_double_click
+            && has_click
+            && pending.as_ref().is_none_or(|p| !p.second_down)
+        {
+            direction = GestureDirection::Click;
         }
         let Some(action) = resolve_gesture_action(plan, button, direction) else {
             debug!(key, %button, ?direction, "gesture with no binding — ignored");
@@ -334,7 +354,6 @@ impl InputDispatcher {
         // click; `resolve_gesture_action` falls back to Click for an unbound
         // DoubleClick, which must not delay single clicks or merge two quick
         // ones.
-        let has_double_click = binds_explicitly(plan, button, GestureDirection::DoubleClick);
         if direction == GestureDirection::Click
             && has_double_click
             && let Some(task) = self.outputs.actions.spawn_delayed_pointer_action(
@@ -374,8 +393,13 @@ impl InputDispatcher {
         button: ButtonId,
     ) {
         let key = session.device_key();
-        let binding = plan.bindings.get(&button);
-        if let Some(binding) = binding {
+        let binding = plan.bindings.get(&button).cloned().map(|binding| {
+            crate::capture_plan::apply_button_debounce(
+                binding,
+                plan.button_debounce.get(&button).copied(),
+            )
+        });
+        if let Some(binding) = &binding {
             debug!(key, ?button, action = %binding.click_action().label(), "HID++ button pulse → binding");
         } else {
             debug!(key, ?button, "HID++ button pulse with no binding — ignored");
@@ -383,7 +407,7 @@ impl InputDispatcher {
         self.outputs.actions.dispatch_hidpp_button_pulse(
             session,
             button,
-            binding,
+            binding.as_ref(),
             plan.pointer.as_ref().map(|pointer| pointer.press(button)),
         );
     }

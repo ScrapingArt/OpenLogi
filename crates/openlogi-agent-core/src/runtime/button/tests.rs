@@ -1685,3 +1685,421 @@ fn a_pointer_change_cancels_a_released_click_that_is_still_waiting() {
     });
     assert!(triggered(&events).is_empty());
 }
+
+fn assert_balanced_lifecycle(events: &[ButtonRuntimeEvent]) {
+    let started: Vec<&PressToken> = events
+        .iter()
+        .filter_map(|event| match event {
+            ButtonRuntimeEvent::Started(press) => Some(&press.token),
+            _ => None,
+        })
+        .collect();
+    let ended: Vec<&PressToken> = events
+        .iter()
+        .filter_map(|event| match event {
+            ButtonRuntimeEvent::Ended { press, .. } => Some(&press.token),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        ended.len(),
+        "every Started must match one Ended: started={started:?}, ended={ended:?}"
+    );
+    for token in &started {
+        assert_eq!(
+            ended.iter().filter(|e| *e == token).count(),
+            1,
+            "token {token:?} must end exactly once"
+        );
+    }
+}
+
+#[test]
+fn multi_click_lifecycle_events_are_balanced_for_single_double_and_triple() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let release_at = |press: &ActivePress, at: Instant| ButtonInput::Up {
+        key: press.token.key.clone(),
+        released_at: at,
+    };
+
+    // Single click timeout balances Started -> Triggered -> Ended
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p1 = hook_press_bound(1, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(&mut state, release_at(&p1, t0), &mut |e| events.push(e));
+    emit_due_long_presses(
+        &mut state,
+        t0 + DOUBLE_CLICK_TIMEOUT + Duration::from_millis(10),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Copy]);
+    assert_balanced_lifecycle(&events);
+
+    // Double click balances both p1 and p2
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p1 = hook_press_bound(1, &binding);
+    let p2 = hook_press_bound(2, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(&mut state, release_at(&p1, t0), &mut |e| events.push(e));
+    process_input(&mut state, ButtonInput::Down(p2.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        release_at(&p2, t0 + Duration::from_millis(20)),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Paste]);
+    assert_balanced_lifecycle(&events);
+
+    // Triple click balances p1, p2, and p3
+    let triple = Binding::MultiClick(MultiClickBinding::with_triple_and_hold(
+        Action::Copy,
+        Action::Paste,
+        Some(Action::Cut),
+        Some(Action::MissionControl),
+    ));
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    for id in 1..=3 {
+        let p = hook_press_bound(id, &triple);
+        process_input(&mut state, ButtonInput::Down(p.clone()), &mut |e| {
+            events.push(e);
+        });
+        process_input(
+            &mut state,
+            release_at(&p, t0 + Duration::from_millis(id * 20)),
+            &mut |e| events.push(e),
+        );
+    }
+    assert_eq!(triggered(&events), [&Action::Cut]);
+    assert_balanced_lifecycle(&events);
+}
+
+#[test]
+fn multi_click_pulse_handles_single_double_and_triple_without_hold_deadline() {
+    use openlogi_core::binding::MultiClickBinding;
+
+    // 1. Single pulse fires click after debounce (even with hold configured, never fires hold)
+    let (sent, received) = mpsc::channel();
+    let mut owner = ButtonRuntimeOwner::spawn(move |event| {
+        sent.send(event)
+            .expect("test receiver should stay connected");
+    })
+    .expect("button worker should start");
+    let input = owner.input();
+    let session = HidppSessionId::with_epoch("mouse-pulse", 1);
+    let binding = Binding::MultiClick(
+        MultiClickBinding::with_triple_and_hold(
+            Action::Copy,
+            Action::Paste,
+            Some(Action::Cut),
+            Some(Action::MissionControl),
+        )
+        .with_debounce(Some(150)),
+    );
+
+    assert!(input.try_hidpp_pulse(
+        &session,
+        ButtonId::Thumbwheel,
+        Some(&binding),
+        ActionDispatchTarget::Keyboard,
+    ));
+    let e1 = recv_event(&received);
+    let e2 = recv_event(&received);
+    let e3 = recv_event(&received);
+    assert!(matches!(e1, ButtonRuntimeEvent::Started(_)));
+    assert!(matches!(
+        e2,
+        ButtonRuntimeEvent::Triggered {
+            action: Action::Copy,
+            ..
+        }
+    ));
+    assert!(matches!(
+        e3,
+        ButtonRuntimeEvent::Ended {
+            reason: EndReason::Released,
+            ..
+        }
+    ));
+    assert_balanced_lifecycle(&[e1, e2, e3]);
+
+    // 2. Rapid triple pulse fires triple with balanced lifecycles
+    for _ in 0..3 {
+        assert!(input.try_hidpp_pulse(
+            &session,
+            ButtonId::Thumbwheel,
+            Some(&binding),
+            ActionDispatchTarget::Keyboard,
+        ));
+    }
+    let mut triple_events = Vec::new();
+    while triple_events.len() < 7 {
+        triple_events.push(recv_event(&received));
+    }
+    assert_eq!(triggered(&triple_events), [&Action::Cut]);
+    assert_balanced_lifecycle(&triple_events);
+    assert!(owner.shutdown());
+
+    // 3. Double pulse (without triple) fires double immediately via process_input
+    let double_binding = Binding::MultiClick(MultiClickBinding::with_hold(
+        Action::Copy,
+        Action::SmartZoom,
+        Action::MissionControl,
+    ));
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let p1 = hook_press_bound(1, &double_binding);
+    let p2 = hook_press_bound(2, &double_binding);
+    process_input(&mut state, ButtonInput::Pulse(p1), &mut |e| events.push(e));
+    assert!(state.next_deadline().is_some());
+    assert!(triggered(&events).is_empty());
+    process_input(&mut state, ButtonInput::Pulse(p2), &mut |e| events.push(e));
+    assert_eq!(triggered(&events), [&Action::SmartZoom]);
+    assert!(state.next_deadline().is_none());
+    assert_balanced_lifecycle(&events);
+}
+
+#[test]
+fn multi_click_duplicate_up_during_awaiting_is_ignored() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let t0 = Instant::now();
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let p1 = hook_press_bound(1, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p1.token.key.clone(),
+            released_at: t0,
+        },
+        &mut |e| events.push(e),
+    );
+    // Duplicate Up while already awaiting next click must be ignored
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p1.token.key.clone(),
+            released_at: t0 + Duration::from_millis(10),
+        },
+        &mut |e| events.push(e),
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, ButtonRuntimeEvent::Ended { .. }))
+    );
+
+    emit_due_long_presses(
+        &mut state,
+        t0 + DOUBLE_CLICK_TIMEOUT + Duration::from_millis(10),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Copy]);
+    assert_balanced_lifecycle(&events);
+}
+
+#[test]
+fn multi_click_incompatible_down_before_deadline_does_not_inherit_old_binding() {
+    use openlogi_core::binding::MultiClickBinding;
+
+    let multi = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let single = Binding::Single(Action::Cut);
+    let t0 = Instant::now();
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let p1 = hook_press_bound(1, &multi);
+    let p2 = hook_press_bound(2, &single);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p1.token.key.clone(),
+            released_at: t0,
+        },
+        &mut |e| events.push(e),
+    );
+    process_input(&mut state, ButtonInput::Down(p2.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p2.token.key.clone(),
+            released_at: t0 + Duration::from_millis(20),
+        },
+        &mut |e| events.push(e),
+    );
+
+    assert_eq!(triggered(&events), Vec::<&Action>::new());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ButtonRuntimeEvent::Ended {
+            press,
+            reason: EndReason::Canceled(CancelReason::RepeatedDown),
+        } if press.token == p1.token
+    )));
+    assert_balanced_lifecycle(&events);
+}
+
+#[test]
+fn multi_click_expired_awaiting_settles_before_late_down_in_process_input() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let expired_at = Instant::now()
+        .checked_sub(DOUBLE_CLICK_TIMEOUT + Duration::from_millis(20))
+        .expect("test clock should permit subtraction");
+
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let p1 = hook_press_bound(1, &binding);
+    let p2 = hook_press_bound(2, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p1.token.key.clone(),
+            released_at: expired_at,
+        },
+        &mut |e| events.push(e),
+    );
+    process_input(&mut state, ButtonInput::Down(p2.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p2.token.key.clone(),
+            released_at: Instant::now(),
+        },
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Copy]);
+    assert_eq!(
+        emission_order(&events),
+        [
+            ("started", &p1.token),
+            ("triggered", &p1.token),
+            ("ended", &p1.token),
+            ("started", &p2.token),
+        ]
+    );
+}
+
+#[test]
+fn multi_click_expired_awaiting_settles_before_queued_down_in_settle_due() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let expired_at = Instant::now()
+        .checked_sub(DOUBLE_CLICK_TIMEOUT + Duration::from_millis(20))
+        .expect("test clock should permit subtraction");
+
+    let (commands, queued) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+    let mut state = ButtonState::default();
+    let p1 = hook_press_bound(1, &binding);
+    let p2 = hook_press_bound(2, &binding);
+    let mut dummy = Vec::new();
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        dummy.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: p1.token.key.clone(),
+            released_at: expired_at,
+        },
+        &mut |e| dummy.push(e),
+    );
+    queue_input(&commands, ButtonInput::Down(p2.clone()));
+    let (_shutdown, shutdown) = mpsc::channel();
+    let shared_generation = AtomicU64::new(0);
+    let mut generation = 0;
+    let mut settled = Vec::new();
+    assert!(!settle_due_long_presses(
+        &queued,
+        &shutdown,
+        &shared_generation,
+        &mut generation,
+        &mut state,
+        None,
+        &mut |e| settled.push(e),
+    ));
+    assert_eq!(triggered(&settled), [&Action::Copy]);
+    assert_eq!(
+        emission_order(&settled),
+        [
+            ("triggered", &p1.token),
+            ("ended", &p1.token),
+            ("started", &p2.token),
+        ]
+    );
+    assert_eq!(
+        state.active(&p2.token).map(ActivePress::multi_click_count),
+        Some(1)
+    );
+}
+
+#[test]
+fn multi_click_expired_awaiting_settles_before_late_down_in_owner() {
+    use openlogi_core::binding::MultiClickBinding;
+
+    let (sent, received) = mpsc::channel();
+    let mut owner = ButtonRuntimeOwner::spawn(move |event| {
+        sent.send(event)
+            .expect("test receiver should stay connected");
+    })
+    .expect("button worker should start");
+    let input = owner.input();
+    let short_debounce = Binding::MultiClick(
+        MultiClickBinding::new(Action::Copy, Action::Paste).with_debounce(Some(150)),
+    );
+    let tok1 = input
+        .try_hook_down(ButtonId::Back, Some(&short_debounce))
+        .expect("down 1");
+    assert!(input.try_hook_up(None, ButtonId::Back));
+    thread::sleep(Duration::from_millis(200));
+    let tok2 = input
+        .try_hook_down(ButtonId::Back, Some(&short_debounce))
+        .expect("down 2");
+    assert!(input.try_hook_up(None, ButtonId::Back));
+    thread::sleep(Duration::from_millis(200));
+    assert!(owner.shutdown());
+
+    let owner_events: Vec<_> = received.try_iter().collect();
+    assert_eq!(triggered(&owner_events), [&Action::Copy, &Action::Copy]);
+    assert!(
+        owner_events
+            .iter()
+            .any(|e| matches!(e, ButtonRuntimeEvent::Started(p) if p.token == tok1))
+    );
+    assert!(
+        owner_events
+            .iter()
+            .any(|e| matches!(e, ButtonRuntimeEvent::Started(p) if p.token == tok2))
+    );
+    assert_balanced_lifecycle(&owner_events);
+}

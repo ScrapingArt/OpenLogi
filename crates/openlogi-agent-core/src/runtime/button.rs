@@ -238,6 +238,12 @@ impl PressBehavior {
         }
     }
 
+    fn clear_hold_deadline(&mut self) {
+        if let Self::MultiClickPending { hold_deadline, .. } = self {
+            *hold_deadline = None;
+        }
+    }
+
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::LongPressPending { deadline, .. } | Self::MultiClickAwaiting { deadline, .. } => {
@@ -471,9 +477,52 @@ impl ButtonState {
         self.active.remove(key)
     }
 
-    fn take_awaiting_multi_click(&mut self, key: &PressKey) -> Option<ActivePress> {
+    fn is_awaiting_multi_click(&self, key: &PressKey) -> bool {
+        self.active
+            .get(key)
+            .is_some_and(|press| matches!(press.behavior, PressBehavior::MultiClickAwaiting { .. }))
+    }
+
+    /// Settle and remove an expired `MultiClickAwaiting` entry for `key` if
+    /// `now >= deadline`, returning `(settled_press, action)`.
+    fn settle_expired_multi_click(
+        &mut self,
+        key: &PressKey,
+        now: Instant,
+    ) -> Option<(ActivePress, Action)> {
+        let press = self.active.get_mut(key)?;
+        let PressBehavior::MultiClickAwaiting { deadline, .. } = press.behavior else {
+            return None;
+        };
+        if now < deadline {
+            return None;
+        }
+        let action = press.fire_long(now)?;
+        let settled = self.active.remove(key)?;
+        Some((settled, action))
+    }
+
+    /// Take a live `MultiClickAwaiting` entry for `key` only if `now < deadline`
+    /// and `incoming` is a compatible `MultiClickPending` press.
+    fn take_awaiting_multi_click(
+        &mut self,
+        key: &PressKey,
+        incoming: &ActivePress,
+        now: Instant,
+    ) -> Option<ActivePress> {
+        let PressBehavior::MultiClickPending {
+            binding: incoming_binding,
+            ..
+        } = &incoming.behavior
+        else {
+            return None;
+        };
         if let Some(press) = self.active.get(key)
-            && matches!(press.behavior, PressBehavior::MultiClickAwaiting { .. })
+            && let PressBehavior::MultiClickAwaiting {
+                binding, deadline, ..
+            } = &press.behavior
+            && now < *deadline
+            && binding == incoming_binding
         {
             self.active.remove(key)
         } else {
@@ -709,12 +758,13 @@ impl ButtonInputHandle {
         target: ActionDispatchTarget,
     ) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
-        let press = self.new_press(
+        let mut press = self.new_press(
             PressKey::new(ButtonSource::Hidpp(session.clone()), button),
             PressBehavior::new(binding, Instant::now()),
             generation,
             target,
         );
+        press.behavior.clear_hold_deadline();
         self.try_input(generation, ButtonInput::Pulse(press))
     }
 

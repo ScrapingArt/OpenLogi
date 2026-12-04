@@ -410,9 +410,12 @@ pub fn plan_for_device(
     ]
     .iter()
     .any(|button| {
-        bindings
-            .get(button)
-            .is_some_and(|binding| binding.click_action() != default_binding(*button))
+        bindings.get(button).is_some_and(|binding| {
+            matches!(
+                binding,
+                Binding::LongPress(_) | Binding::WheelHold(_) | Binding::MultiClick(_)
+            ) || binding.click_action() != default_binding(*button)
+        })
     });
     let thumbwheel_sensitivity = config.thumbwheel_sensitivity(config_key);
     let button_debounce = resolve_button_debounce(config, config_key, &bindings);
@@ -475,7 +478,8 @@ fn button_needs_divert(button: ButtonId, binding: &Binding) -> bool {
     }
 }
 
-fn resolve_button_debounce(
+/// Resolve the per-button double-click debounce window for `config_key`.
+pub(crate) fn resolve_button_debounce(
     config: &Config,
     config_key: &str,
     bindings: &BTreeMap<ButtonId, Binding>,
@@ -491,6 +495,21 @@ fn resolve_button_debounce(
         }
     }
     button_debounce
+}
+
+/// Apply `DeviceConfig::button_debounce` as fallback when a `MultiClick`
+/// binding has no explicit `debounce_ms`.
+pub(crate) fn apply_button_debounce(
+    binding: Binding,
+    debounce: Option<std::time::Duration>,
+) -> Binding {
+    match binding {
+        Binding::MultiClick(mc) if mc.debounce_ms().is_none() => {
+            let ms = debounce.and_then(|d| u32::try_from(d.as_millis()).ok());
+            Binding::MultiClick(mc.with_debounce(ms))
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -1394,5 +1413,63 @@ mod tests {
         } else {
             assert!(plan.dispatch.side_gesture_bindings.is_empty());
         }
+    }
+
+    #[test]
+    fn thumbwheel_multi_click_long_press_and_wheel_hold_enable_capture_thumbwheel() {
+        use openlogi_core::binding::MultiClickBinding;
+
+        for binding in [
+            Binding::MultiClick(MultiClickBinding::new(Action::None, Action::SmartZoom)),
+            Binding::LongPress(LongPressBinding::new(Action::None, Action::Copy)),
+            Binding::WheelHold(WheelHoldBinding::zoom(Action::None)),
+        ] {
+            let mut cfg = Config::default();
+            cfg.set_binding("2b042", ButtonId::Thumbwheel, binding.clone());
+            let plan = plan_for_device(&cfg, "2b042", route(), None, 0, true);
+            assert!(
+                plan.target.spec.capture_thumbwheel,
+                "binding {binding:?} on Thumbwheel must set capture_thumbwheel = true"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_button_debounce_falls_back_to_device_debounce_when_unspecified() {
+        use openlogi_core::binding::MultiClickBinding;
+        use std::time::Duration;
+
+        let mut cfg = Config::default();
+        let implicit = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+        let explicit = Binding::MultiClick(
+            MultiClickBinding::new(Action::Copy, Action::Paste).with_debounce(Some(250)),
+        );
+        cfg.set_binding("2b042", ButtonId::Back, implicit.clone());
+        cfg.set_binding("2b042", ButtonId::Forward, explicit.clone());
+        cfg.set_button_debounce("2b042", ButtonId::Back, 180);
+
+        let plan = plan_for_device(&cfg, "2b042", route(), None, 0, true);
+        assert_eq!(
+            plan.dispatch.debounce_for(ButtonId::Back),
+            Duration::from_millis(180)
+        );
+        assert_eq!(
+            plan.dispatch.debounce_for(ButtonId::Forward),
+            Duration::from_millis(250)
+        );
+
+        let Binding::MultiClick(applied_mc) = apply_button_debounce(
+            implicit,
+            plan.dispatch.button_debounce.get(&ButtonId::Back).copied(),
+        ) else {
+            panic!("expected MultiClick binding");
+        };
+        assert_eq!(applied_mc.debounce(), Duration::from_millis(180));
+        let Binding::MultiClick(preserved_mc) =
+            apply_button_debounce(explicit, Some(Duration::from_millis(180)))
+        else {
+            panic!("expected MultiClick binding");
+        };
+        assert_eq!(preserved_mc.debounce(), Duration::from_millis(250));
     }
 }

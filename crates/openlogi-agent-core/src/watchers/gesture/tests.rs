@@ -1205,18 +1205,19 @@ async fn gesture_double_click_debounces_custom_window_and_drops_expired_pending_
     );
 
     // 3. 77917d4e: A fresh click after the previous pending click already fired stays a single click
+    // even when CaptureAccum's fixed 400ms timeout classifies it as DoubleClick.
     tokio::time::sleep(Duration::from_millis(50)).await;
     dispatch_gesture_tap(
         &mut dispatcher,
         &id,
         session.dispatch(),
         ButtonId::GestureButton,
-        GestureDirection::Click,
+        GestureDirection::DoubleClick,
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         ring_rx.try_recv().is_ok(),
-        "a click after a fired single click must stay a single click"
+        "a DoubleClick emitted after custom debounce expiry must be demoted to Click"
     );
 
     scroll.shutdown();
