@@ -479,7 +479,7 @@ fn button_needs_divert(button: ButtonId, binding: &Binding) -> bool {
 }
 
 /// Resolve the per-button double-click debounce window for `config_key`,
-/// preferring an explicit [`MultiClickBinding::debounce_ms`] over the
+/// preferring an explicit [`openlogi_core::binding::MultiClickBinding::debounce_ms`] over the
 /// per-button `DeviceConfig::button_debounce` fallback.
 pub(crate) fn resolve_button_debounce(
     config: &Config,
