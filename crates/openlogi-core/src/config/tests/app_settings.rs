@@ -259,3 +259,36 @@ fn an_unknown_update_channel_is_rejected() {
     .expect_err("an unknown channel must not load as another one");
     assert!(error.to_string().contains("nightly"), "{error}");
 }
+
+#[test]
+fn scroll_engine_mode_defaults_for_old_configs_and_roundtrips() {
+    for body in [
+        "schema_version = 11\n",
+        "schema_version = 11\n[app_settings]\nlaunch_at_login = false\n",
+    ] {
+        let parsed: Config = toml::from_str(body).expect("config predating scroll engine mode");
+        assert_eq!(
+            parsed.app_settings.scroll_engine_mode,
+            ScrollEngineMode::UpstreamMomentum
+        );
+    }
+    assert_eq!(
+        AppSettings::default().scroll_engine_mode,
+        ScrollEngineMode::UpstreamMomentum
+    );
+
+    for (mode, spelling) in [
+        (ScrollEngineMode::UpstreamMomentum, "upstream_momentum"),
+        (ScrollEngineMode::OptionsPlus, "options_plus"),
+    ] {
+        let mut cfg = Config::default();
+        cfg.app_settings.launch_at_login = false;
+        cfg.app_settings.scroll_engine_mode = mode;
+        let body = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(
+            body.contains(&format!("scroll_engine_mode = \"{spelling}\"")),
+            "{body}"
+        );
+        assert_eq!(write_and_read(&cfg).app_settings.scroll_engine_mode, mode);
+    }
+}

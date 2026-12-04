@@ -103,7 +103,7 @@ axwatch = "0.1"
 # Version-aligned GPUI snapshots. Keep the core and platform on one release so
 # the desktop, overlay, and their integrations share the same GPUI types.
 gpui = { package = "gpui-pre", version = "=0.3.10" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "x11", "wayland"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 # Keep Kit on a release checkout: build.rs embeds its repository-level themes.
 # Use the default upstream GPUI backend, without the experimental gpui-fast feature.
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", tag = "v0.8.1" }

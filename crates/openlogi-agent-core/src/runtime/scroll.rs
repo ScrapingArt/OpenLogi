@@ -17,8 +17,16 @@
 //! arriving. A finger stopping the wheel ends the motion at once.
 //! Off, the wheel eases exactly as any other wheel does.
 
+// Fulfilment differs between a crate's targets: wired into the scroll worker
+// in Phase 2, so `--lib` sees dead code while `--test` compiles module tests.
+#[expect(clippy::allow_attributes, reason = "see above")]
+#[allow(dead_code, reason = "wired into ScrollRuntime in Phase 2")]
+mod debounce;
 mod free_spin;
 mod glide;
+#[expect(clippy::allow_attributes, reason = "see above")]
+#[allow(dead_code, reason = "wired into ScrollRuntime in Phase 2")]
+mod lo_model;
 mod reverse_lock;
 mod velocity;
 mod worker;

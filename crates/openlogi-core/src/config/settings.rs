@@ -150,6 +150,18 @@ pub enum MouseProfileTarget {
     Focused,
 }
 
+/// Which scroll engine drives smoothed vertical mouse-wheel output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollEngineMode {
+    /// OpenLogi's finite easing and SmartShift free-spin momentum glide.
+    #[default]
+    UpstreamMomentum,
+    /// Measured Options+ per-report EMA speed-gain model (immediate phaseless
+    /// pixel output, no glide).
+    OptionsPlus,
+}
+
 /// App-wide preferences not tied to any particular device.
 ///
 /// All fields are `#[serde(default)]` so adding a new one is backward
@@ -237,6 +249,10 @@ pub struct AppSettings {
     /// overrides. Off by default.
     #[serde(default)]
     pub momentum_scrolling: MomentumScrolling,
+    /// Which scroll engine drives smoothed vertical wheel output. Defaults to
+    /// [`ScrollEngineMode::UpstreamMomentum`].
+    #[serde(default)]
+    pub scroll_engine_mode: ScrollEngineMode,
     /// Which app icon the user picked. Applied at launch, and whenever it
     /// changes, by whichever process owns a surface showing one — on macOS the
     /// GUI hands the choice to the Dock and writes it onto the bundle (so the
@@ -380,6 +396,26 @@ impl VerticalScrollSensitivity {
     pub fn scroll_multiplier(self) -> f64 {
         f64::from(self.into_inner()) / f64::from(Self::DEFAULT.into_inner())
     }
+
+    /// The Logi Options+ "scrolling speed" setting in `[-1, 1]` this slider
+    /// position stands for; the smooth main-wheel model maps it linearly onto
+    /// its speed scalar in `[0.06, 1.2]`.
+    ///
+    /// Piecewise linear and monotonic, anchored so that [`Self::DEFAULT`] is
+    /// exactly `0.0` (Options+'s default), the minimum is `-1.0` and the
+    /// maximum is `1.0`. The two sides have different slopes because the
+    /// default sits near the bottom of OpenLogi's scale, whereas Options+'s
+    /// default is the middle of its own.
+    #[must_use]
+    pub fn lo_speed_setting(self) -> f64 {
+        let raw = f64::from(self.into_inner());
+        let default = f64::from(Self::DEFAULT.into_inner());
+        if raw <= default {
+            (raw - default) / (default - f64::from(SENSITIVITY_MIN))
+        } else {
+            (raw - default) / (f64::from(SENSITIVITY_MAX) - default)
+        }
+    }
 }
 
 impl Default for VerticalScrollSensitivity {
@@ -508,6 +544,7 @@ impl Default for AppSettings {
             smooth_scroll: false,
             vertical_scroll_sensitivity: VerticalScrollSensitivity::DEFAULT,
             momentum_scrolling: MomentumScrolling::default(),
+            scroll_engine_mode: ScrollEngineMode::UpstreamMomentum,
             auto_download_assets: true,
             asset_source: AssetSourcePreference::Automatic,
             language: None,
@@ -1183,6 +1220,27 @@ mod tests {
         assert!((high.max_glide_speed() - 15000.0).abs() < 1e-9);
         assert_eq!(high.glide_length(), Duration::from_millis(1200));
         assert!((high.repeat_boost() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vertical_sensitivity_maps_monotonically_onto_the_options_plus_speed_range() {
+        let speed = |raw| {
+            VerticalScrollSensitivity::try_new(raw)
+                .expect("valid sensitivity")
+                .lo_speed_setting()
+        };
+        assert!(
+            VerticalScrollSensitivity::DEFAULT.lo_speed_setting().abs() < f64::EPSILON,
+            "the default is the Options+ default"
+        );
+        assert!((speed(SENSITIVITY_MIN) + 1.0).abs() < 1e-12);
+        assert!((speed(SENSITIVITY_MAX) - 1.0).abs() < 1e-12);
+        let mut previous = f64::NEG_INFINITY;
+        for raw in SENSITIVITY_MIN..=SENSITIVITY_MAX {
+            let value = speed(raw);
+            assert!(value > previous && (-1.0..=1.0).contains(&value), "{raw}");
+            previous = value;
+        }
     }
 
     #[test]

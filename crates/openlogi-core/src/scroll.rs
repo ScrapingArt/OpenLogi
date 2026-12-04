@@ -5,6 +5,22 @@ use std::time::Duration;
 
 use crate::config::GlideShape;
 
+/// Notches a mouse wheel travels per inch of on-screen distance at unit gain,
+/// as measured from recorded Options+ event traces.
+const WHEEL_NOTCHES_PER_INCH: f64 = 7.714_285_714_285_714;
+
+/// The screen resolution wheel distances are measured against, in pixels per
+/// inch. Pixel distances divided by it give the inches a wheel speed model
+/// works in.
+pub const WHEEL_REFERENCE_DPI: f64 = 100.0;
+
+/// Pixels one wheel notch scrolls at unit gain (about 12.96).
+///
+/// The one owner of how far a notch is: the Options+ wheel model scales its
+/// pixel output from it and non-macOS backends convert those pixels back to
+/// wheel ticks with it, so the two cannot drift apart.
+pub const WHEEL_PIXELS_PER_NOTCH: f64 = WHEEL_REFERENCE_DPI / WHEEL_NOTCHES_PER_INCH;
+
 /// A signed two-axis scroll distance with an explicit unit.
 ///
 /// Positive horizontal values scroll right; positive vertical values scroll
@@ -149,8 +165,17 @@ impl GlideCurve {
 mod tests {
     use std::time::Duration;
 
-    use super::{GlideCurve, ScrollDelta};
+    use super::{GlideCurve, ScrollDelta, WHEEL_PIXELS_PER_NOTCH, WHEEL_REFERENCE_DPI};
     use crate::config::GlideShape;
+
+    #[test]
+    fn a_notch_is_about_thirteen_pixels() {
+        assert!((WHEEL_REFERENCE_DPI - 100.0).abs() < f64::EPSILON);
+        assert!(
+            (WHEEL_PIXELS_PER_NOTCH - 12.963).abs() < 1e-3,
+            "{WHEEL_PIXELS_PER_NOTCH}"
+        );
+    }
 
     #[test]
     fn units_remain_distinct() {
