@@ -14,22 +14,22 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window,
-    div, px, relative,
+    App, Context, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    Styled, Subscription, Window, div, px, relative,
 };
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
-use openlogi_core::config::MomentumScrolling;
+use openlogi_core::config::{MomentumScrolling, ScrollEngineMode};
 
 use super::glide_shape::glide_shape_picker;
 use crate::state::{AppState, StateEvent};
 use crate::ui::commit_slider::{CommitSlider, SliderRange};
 use crate::ui::components::{Toggle, toggle_row};
 use crate::ui::slider_row::SliderRow;
-use crate::ui::theme::{self, Palette, Typography as _};
+use crate::ui::theme::{self, Palette, SelectableStyle as _, Typography as _};
 
 /// Stops on every setting's slider.
 const STOPS: usize = 7;
@@ -213,6 +213,8 @@ pub(super) fn commit(
 /// What a [`MomentumPanel`] renders from, read once per frame.
 #[derive(Clone, Copy, Debug, Default)]
 struct Snapshot {
+    /// The app-wide vertical scroll engine mode.
+    scroll_engine_mode: ScrollEngineMode,
     /// The settings the panel edits.
     momentum: MomentumScrolling,
     /// Settings → General's settings.
@@ -231,6 +233,7 @@ impl Snapshot {
     fn read(state: &AppState, scope: MomentumScope) -> Self {
         let general = state.app_settings().momentum_scrolling;
         Self {
+            scroll_engine_mode: state.app_settings().scroll_engine_mode,
             momentum: match scope {
                 MomentumScope::General => general,
                 MomentumScope::SelectedDevice => state.current_momentum_scrolling(),
@@ -342,34 +345,38 @@ impl Render for MomentumPanel {
         let shown = AppState::try_read(cx)
             .map_or_else(Snapshot::default, |state| Snapshot::read(state, scope));
         let momentum = shown.momentum;
+        let upstream_active = shown.scroll_engine_mode == ScrollEngineMode::UpstreamMomentum;
         // On a mouse's tab the glide needs its Smooth wheel: turning it on
         // asks to turn that on too, where this link can.
         let on_device = scope == MomentumScope::SelectedDevice;
         let offer_smooth_wheel = on_device && !shown.smooth_wheel && shown.can_smooth;
-        let settings = momentum
-            .enabled
-            .then(|| self.settings(pal, momentum, window, cx));
+        let header = scroll_engine_header(scope, shown.scroll_engine_mode, pal, cx);
+        let settings =
+            (upstream_active && momentum.enabled).then(|| self.settings(pal, momentum, window, cx));
         v_flex()
             .gap_4()
             .w_full()
-            .child(toggle_row(
-                "momentum-scrolling-row",
-                pal,
-                tr!("pointer.momentum"),
-                tr!("pointer.momentum_description"),
-                Toggle::new("momentum-scrolling-toggle")
-                    .selected(momentum.enabled)
-                    .on_change(move |enabled, window, cx| {
-                        if *enabled && offer_smooth_wheel {
-                            confirm_turning_on_with_smooth_wheel(window, cx);
-                        } else {
-                            commit(cx, scope, |m| m.enabled = *enabled);
-                        }
-                    }),
-            ))
-            .child(scope_line(scope, shown, pal))
+            .child(header)
+            .when(upstream_active, |this| {
+                this.child(toggle_row(
+                    "momentum-scrolling-row",
+                    pal,
+                    tr!("pointer.momentum"),
+                    tr!("pointer.momentum_description"),
+                    Toggle::new("momentum-scrolling-toggle")
+                        .selected(momentum.enabled)
+                        .on_change(move |enabled, window, cx| {
+                            if *enabled && offer_smooth_wheel {
+                                confirm_turning_on_with_smooth_wheel(window, cx);
+                            } else {
+                                commit(cx, scope, |m| m.enabled = *enabled);
+                            }
+                        }),
+                ))
+                .child(scope_line(scope, shown, pal))
+            })
             .when(
-                on_device && momentum.enabled && !shown.smooth_wheel,
+                upstream_active && on_device && momentum.enabled && !shown.smooth_wheel,
                 |this| {
                     this.child(
                         div()
@@ -380,6 +387,88 @@ impl Render for MomentumPanel {
                 },
             )
             .children(settings)
+    }
+}
+
+fn scroll_engine_label(mode: ScrollEngineMode) -> SharedString {
+    match mode {
+        ScrollEngineMode::UpstreamMomentum => tr!("pointer.scroll_engine_upstream"),
+        ScrollEngineMode::OptionsPlus => tr!("pointer.scroll_engine_options_plus"),
+    }
+}
+
+/// Mutable Scroll Engine selector on `MomentumScope::General`; read-only caption
+/// on `MomentumScope::SelectedDevice` noting it follows Settings → General.
+fn scroll_engine_header(
+    scope: MomentumScope,
+    current: ScrollEngineMode,
+    pal: Palette,
+    cx: &App,
+) -> gpui::AnyElement {
+    match scope {
+        MomentumScope::General => {
+            let modes = [
+                (
+                    "scroll-engine-upstream",
+                    ScrollEngineMode::UpstreamMomentum,
+                    tr!("pointer.scroll_engine_upstream"),
+                ),
+                (
+                    "scroll-engine-options-plus",
+                    ScrollEngineMode::OptionsPlus,
+                    tr!("pointer.scroll_engine_options_plus"),
+                ),
+            ];
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_body()
+                                .text_color(pal.text_primary)
+                                .child(tr!("pointer.scroll_engine")),
+                        )
+                        .child(ButtonGroup::new("scroll-engine-mode").outline().children(
+                            modes.into_iter().map(|(id, mode, label)| {
+                                Button::new(id)
+                                    .label(label)
+                                    .selected(current == mode)
+                                    .selected_segment(current == mode, cx)
+                                    .debug_selector(move || id.into())
+                                    .on_click(move |_, _, cx| {
+                                        AppState::apply(cx, |state| {
+                                            state.commit_scroll_engine_mode(mode)
+                                        });
+                                    })
+                            }),
+                        )),
+                )
+                .child(div().text_caption().text_color(pal.text_muted).child(
+                    if current == ScrollEngineMode::OptionsPlus {
+                        tr!("pointer.scroll_engine_options_plus_description")
+                    } else {
+                        tr!("pointer.scroll_engine_description")
+                    },
+                ))
+                .into_any_element()
+        }
+        MomentumScope::SelectedDevice => {
+            let engine = scroll_engine_label(current);
+            div()
+                .text_caption()
+                .text_color(pal.text_muted)
+                .debug_selector(|| "scroll-engine-caption".into())
+                .child(tr!(
+                    "pointer.scroll_engine_follows_general",
+                    engine => engine
+                ))
+                .into_any_element()
+        }
     }
 }
 
@@ -620,5 +709,132 @@ mod tests {
             );
             assert_eq!(state.momentum_override_count(), 1);
         });
+    }
+
+    #[gpui::test]
+    fn general_scope_selector_switches_scroll_engine_live_and_collapses_glide_controls(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Modifiers;
+        use openlogi_core::config::ScrollEngineMode;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::register_builtin_themes(cx);
+        });
+        cx.update(|cx| {
+            let resolver = AssetResolver::new();
+            let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let inventories = [direct_inventory([1, 2, 3, 4])];
+            let state = cx.new(|_| {
+                AppState::new(Sources {
+                    inventories: &inventories,
+                    ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+                })
+            });
+            AppState::set_global(state, cx);
+        });
+        let (_panel, visual) =
+            cx.add_window_view(|_, cx| MomentumPanel::new(MomentumScope::General, cx));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let upstream_btn = visual
+            .debug_bounds("scroll-engine-upstream")
+            .expect("General scope renders Upstream Momentum segment");
+        let options_plus_btn = visual
+            .debug_bounds("scroll-engine-options-plus")
+            .expect("General scope renders Options+ Classic segment");
+        assert!(
+            visual.debug_bounds("momentum-scrolling-row").is_some(),
+            "UpstreamMomentum shows glide controls"
+        );
+
+        visual.simulate_click(options_plus_btn.center(), Modifiers::default());
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = AppState::try_read(cx).expect("state installed");
+            assert_eq!(
+                state.app_settings().scroll_engine_mode,
+                ScrollEngineMode::OptionsPlus
+            );
+        });
+        assert!(
+            visual.debug_bounds("momentum-scrolling-row").is_none(),
+            "OptionsPlus collapses upstream glide controls"
+        );
+        assert!(
+            visual.debug_bounds("scroll-engine-options-plus").is_some(),
+            "Scroll Engine selector stays visible"
+        );
+
+        visual.simulate_click(upstream_btn.center(), Modifiers::default());
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = AppState::try_read(cx).expect("state installed");
+            assert_eq!(
+                state.app_settings().scroll_engine_mode,
+                ScrollEngineMode::UpstreamMomentum
+            );
+        });
+        assert!(
+            visual.debug_bounds("momentum-scrolling-row").is_some(),
+            "switching back expands upstream glide controls"
+        );
+    }
+
+    #[gpui::test]
+    fn selected_device_scope_shows_readonly_caption_and_collapses_with_general_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use openlogi_core::config::ScrollEngineMode;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::register_builtin_themes(cx);
+        });
+        cx.update(|cx| {
+            let resolver = AssetResolver::new();
+            let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let inventories = [direct_inventory([1, 2, 3, 4])];
+            let state = cx.new(|_| {
+                AppState::new(Sources {
+                    inventories: &inventories,
+                    ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+                })
+            });
+            AppState::set_global(state, cx);
+        });
+        let (_panel, visual) =
+            cx.add_window_view(|_, cx| MomentumPanel::new(MomentumScope::SelectedDevice, cx));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            visual.debug_bounds("scroll-engine-upstream").is_none()
+                && visual.debug_bounds("scroll-engine-options-plus").is_none(),
+            "SelectedDevice scope must NOT render mutable Scroll Engine selector"
+        );
+        assert!(
+            visual.debug_bounds("scroll-engine-caption").is_some(),
+            "SelectedDevice scope renders read-only scroll engine caption"
+        );
+        assert!(
+            visual.debug_bounds("momentum-scrolling-row").is_some(),
+            "SelectedDevice shows glide controls under UpstreamMomentum"
+        );
+
+        visual.update(|window, cx| {
+            AppState::apply(cx, |state| {
+                state.commit_scroll_engine_mode(ScrollEngineMode::OptionsPlus)
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            visual.debug_bounds("momentum-scrolling-row").is_none(),
+            "SelectedDevice collapses glide controls when General mode switches to OptionsPlus"
+        );
+        assert!(
+            visual.debug_bounds("scroll-engine-caption").is_some(),
+            "SelectedDevice read-only caption stays visible"
+        );
     }
 }

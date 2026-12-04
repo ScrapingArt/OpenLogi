@@ -112,11 +112,12 @@ fn configured_wheel_mode_gates_resolution_and_inversion_independently() {
     assert_eq!(configured_wheel_mode(&config, &device, true, None), None);
 }
 
-/// Momentum scrolling measures the diverted wheel's speed, so with it on for
-/// the device the divert asks for high-resolution reports; off, the wheel
-/// reports as before.
+/// Diverted main wheels always request high-resolution reports under both
+/// `UpstreamMomentum` and `OptionsPlus` so upstream `restore_resolution`
+/// gates cleanly on `capabilities.multiplier > 1` while both engines receive
+/// full wheel resolution.
 #[test]
-fn momentum_scrolling_diverts_the_wheel_in_high_resolution() {
+fn main_wheel_diverts_in_high_resolution_under_both_scroll_engines() {
     let mut config = Config::default();
     config.set_smooth_wheel("a", true);
     let mut device = dev("a", 1, true);
@@ -129,15 +130,16 @@ fn momentum_scrolling_diverts_the_wheel_in_high_resolution() {
             .expect("the wheel is diverted")
             .high_resolution
     };
-    assert!(!divert(&config));
+    assert!(divert(&config), "UpstreamMomentum with momentum off");
     config.app_settings.momentum_scrolling.enabled = true;
-    assert!(divert(&config));
-    // The device's own setting wins over the app-wide default.
+    assert!(divert(&config), "UpstreamMomentum with momentum on");
     config.set_device_momentum_scrolling(
         "a",
         Some(openlogi_core::config::MomentumScrolling::default()),
     );
-    assert!(!divert(&config), "this mouse turned it off for itself");
+    assert!(divert(&config), "device momentum override off");
+    config.app_settings.scroll_engine_mode = openlogi_core::config::ScrollEngineMode::OptionsPlus;
+    assert!(divert(&config), "OptionsPlus mode");
 }
 
 /// Smooth scrolling diverts the wheel only with the device's opt-in, its
@@ -162,7 +164,7 @@ fn the_main_wheel_is_diverted_only_with_every_gate_open() {
         Some(MainWheelDivert {
             resolution: Some(ScrollResolution::High),
             inverted: Some(true),
-            high_resolution: false,
+            high_resolution: true,
         })
     );
     assert_eq!(

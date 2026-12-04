@@ -17,15 +17,9 @@
 //! arriving. A finger stopping the wheel ends the motion at once.
 //! Off, the wheel eases exactly as any other wheel does.
 
-// Fulfilment differs between a crate's targets: wired into the scroll worker
-// in Phase 2, so `--lib` sees dead code while `--test` compiles module tests.
-#[expect(clippy::allow_attributes, reason = "see above")]
-#[allow(dead_code, reason = "wired into ScrollRuntime in Phase 2")]
 mod debounce;
 mod free_spin;
 mod glide;
-#[expect(clippy::allow_attributes, reason = "see above")]
-#[allow(dead_code, reason = "wired into ScrollRuntime in Phase 2")]
 mod lo_model;
 mod reverse_lock;
 mod velocity;
@@ -39,10 +33,13 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use openlogi_core::config::MomentumParams;
-use openlogi_core::scroll::ScrollDelta;
+use openlogi_core::scroll::{ScrollDelta, WHEEL_PIXELS_PER_NOTCH};
 use openlogi_inject::SmoothScrollPhase;
+use tracing::trace;
 
+use self::debounce::{MiddlePressWindow, WheelReboundGuard};
 use self::free_spin::{FreeSpinDetector, WheelPhase};
+use self::lo_model::LoWheelModel;
 use self::reverse_lock::{Admit, ReverseLock};
 use self::velocity::Velocity;
 use crate::runtime::HidppSessionId;
@@ -162,6 +159,8 @@ enum FrameKind {
     /// declares a trackpad gesture (rubber-band overscroll, and WebKit gesture
     /// latching that starves sites scrolling from JS wheel handlers).
     Glide,
+    /// Immediate phaseless pixel output from the Options+ wheel model.
+    OptionsPlus,
 }
 
 /// What a frame's `delta` counts.
@@ -212,18 +211,35 @@ impl ScrollFrame {
         }
     }
 
+    /// One immediate phaseless pixel frame from the Options+ wheel model.
+    fn options_plus(delta: WheelDelta) -> Self {
+        Self {
+            delta,
+            phase: SmoothScrollPhase::Changed,
+            kind: FrameKind::OptionsPlus,
+            unit: FrameUnit::Pixels {
+                per_tick: WHEEL_PIXELS_PER_NOTCH,
+            },
+        }
+    }
+
     /// Distance for backends that accept fractional wheel ticks, not pixels.
     #[cfg(any(test, not(target_os = "macos")))]
     fn wheel_delta(self) -> WheelDelta {
         match self.unit {
             FrameUnit::Ticks => self.delta,
-            // Use a fixed reference, not this frame's configured distance:
-            // dividing by `per_tick` would cancel the distance slider out.
-            // Native applications still choose how far a wheel tick moves.
-            FrameUnit::Pixels { .. } => self.delta.scale(
-                f64::from(openlogi_core::config::MomentumScrolling::default().pixels_per_notch)
-                    .recip(),
-            ),
+            // Options+ pixel frames convert back to ticks via
+            // `WHEEL_PIXELS_PER_NOTCH`; UpstreamMomentum glide/step frames use
+            // `MomentumScrolling`'s default 28 px reference so changing
+            // `pixels_per_notch` is not cancelled out.
+            FrameUnit::Pixels { per_tick } => {
+                let reference = if self.kind == FrameKind::OptionsPlus {
+                    per_tick
+                } else {
+                    f64::from(openlogi_core::config::MomentumScrolling::default().pixels_per_notch)
+                };
+                self.delta.scale(reference.recip())
+            }
         }
     }
 
@@ -467,6 +483,87 @@ impl OutputStream {
             ));
         }
         *self = Self::Idle;
+    }
+}
+
+/// Pure per-source state machine for the Options+ vertical scroll engine.
+struct OptionsPlusWheel {
+    rebound: Option<WheelReboundGuard>,
+    model: LoWheelModel,
+}
+
+impl OptionsPlusWheel {
+    fn new(use_rebound: bool, speed_setting: f64) -> Self {
+        Self {
+            rebound: use_rebound.then(WheelReboundGuard::default),
+            model: LoWheelModel::new(speed_setting),
+        }
+    }
+}
+
+struct OptionsPlusEngine {
+    speed_setting: f64,
+    wheels: HashMap<ScrollSource, OptionsPlusWheel>,
+}
+
+impl OptionsPlusEngine {
+    fn new(speed_setting: f64) -> Self {
+        Self {
+            speed_setting,
+            wheels: HashMap::new(),
+        }
+    }
+
+    fn set_speed_setting(&mut self, speed_setting: f64) {
+        self.speed_setting = speed_setting;
+        for wheel in self.wheels.values_mut() {
+            wheel.model.set_speed_setting(speed_setting);
+        }
+    }
+
+    fn process(
+        &mut self,
+        source: ScrollSource,
+        notches: f64,
+        at: Instant,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) {
+        let use_rebound = matches!(source, ScrollSource::Hidpp(_, HidppWheel::Main));
+        let wheel = self
+            .wheels
+            .entry(source)
+            .or_insert_with(|| OptionsPlusWheel::new(use_rebound, self.speed_setting));
+        if let Some(rebound) = &mut wheel.rebound
+            && !rebound.admits(notches, at)
+        {
+            return;
+        }
+        let output = wheel.model.process(notches, at);
+        trace!(
+            pixels = output.pixels,
+            line_delta = output.line_delta,
+            gain = output.gain,
+            ema_ips = output.ema_ips,
+            "options+ scroll frame"
+        );
+        if output.pixels != 0 {
+            emit(ScrollFrame::options_plus(WheelDelta {
+                x: 0.0,
+                y: f64::from(output.pixels),
+            }));
+        }
+    }
+
+    fn cancel_source(&mut self, source: &ScrollSource) {
+        self.wheels.remove(source);
+    }
+
+    fn cancel_session(&mut self, session: &HidppSessionId) {
+        self.wheels.retain(|source, _| !source.in_session(session));
+    }
+
+    fn reset(&mut self) {
+        self.wheels.clear();
     }
 }
 

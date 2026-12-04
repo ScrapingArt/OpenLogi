@@ -3,54 +3,75 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use openlogi_core::config::{MomentumParams, VerticalScrollSensitivity};
+use openlogi_core::config::{MomentumParams, ScrollEngineMode, VerticalScrollSensitivity};
 use openlogi_core::scroll::ScrollDelta;
 use tracing::warn;
 
-use super::{HidppWheel, ScrollEngine, ScrollFrame, ScrollSource, WheelDelta};
+use super::{
+    HidppWheel, MiddlePressWindow, OptionsPlusEngine, ScrollEngine, ScrollFrame, ScrollSource,
+    WheelDelta,
+};
 use crate::runtime::{HidppSessionId, receive_command};
 
 /// OS-hook callbacks must fail open rather than wait for the worker.
 const INPUT_QUEUE_CAPACITY: usize = 128;
 /// Bounds graceful process shutdown if platform injection stops returning.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const SMOOTH_SCROLL_FLAG: u8 = 0x80;
-const SENSITIVITY_MASK: u8 = !SMOOTH_SCROLL_FLAG;
+const SMOOTH_SCROLL_FLAG: u16 = 0x0080;
+const OPTIONS_PLUS_FLAG: u16 = 0x0100;
+const SENSITIVITY_MASK: u16 = 0x007F;
 
 #[derive(Clone, Copy)]
 struct ScrollPreferenceSnapshot {
     smooth_scroll: bool,
     vertical_sensitivity: VerticalScrollSensitivity,
+    scroll_engine_mode: ScrollEngineMode,
 }
 
 /// Atomically published settings read from input callbacks and the scroll
 /// worker without taking the orchestrator's config lock.
 ///
-/// The smooth-scroll flag occupies the high bit and the validated `1..=100`
-/// sensitivity occupies the low seven bits. One byte therefore publishes a
-/// consistent settings snapshot instead of two independently changing values.
+/// The validated `1..=100` sensitivity occupies the low seven bits, the
+/// smooth-scroll flag occupies bit 7, and the scroll-engine mode occupies bit 8.
+/// One `u16` therefore publishes a consistent settings snapshot instead of
+/// independently changing values.
 pub struct ScrollPreferences {
-    encoded: AtomicU8,
+    encoded: AtomicU16,
+    middle_press: MiddlePressWindow,
 }
 
 impl ScrollPreferences {
     /// Create a live settings cell from validated config values.
     #[must_use]
-    pub fn new(smooth_scroll: bool, vertical_sensitivity: VerticalScrollSensitivity) -> Self {
+    pub fn new(
+        smooth_scroll: bool,
+        vertical_sensitivity: VerticalScrollSensitivity,
+        scroll_engine_mode: ScrollEngineMode,
+    ) -> Self {
         Self {
-            encoded: AtomicU8::new(Self::encode(smooth_scroll, vertical_sensitivity)),
+            encoded: AtomicU16::new(Self::encode(
+                smooth_scroll,
+                vertical_sensitivity,
+                scroll_engine_mode,
+            )),
+            middle_press: MiddlePressWindow::default(),
         }
     }
 
-    /// Publish both settings as one snapshot.
-    pub fn publish(&self, smooth_scroll: bool, vertical_sensitivity: VerticalScrollSensitivity) {
+    /// Publish all scroll preferences as one atomic snapshot.
+    pub fn publish(
+        &self,
+        smooth_scroll: bool,
+        vertical_sensitivity: VerticalScrollSensitivity,
+        scroll_engine_mode: ScrollEngineMode,
+    ) {
         self.encoded.store(
-            Self::encode(smooth_scroll, vertical_sensitivity),
+            Self::encode(smooth_scroll, vertical_sensitivity, scroll_engine_mode),
             Ordering::Relaxed,
         );
     }
@@ -67,21 +88,43 @@ impl ScrollPreferences {
         self.load().vertical_sensitivity
     }
 
-    fn encode(smooth_scroll: bool, vertical_sensitivity: VerticalScrollSensitivity) -> u8 {
-        let sensitivity = u8::from(vertical_sensitivity);
-        debug_assert_eq!(sensitivity & SMOOTH_SCROLL_FLAG, 0);
-        sensitivity | if smooth_scroll { SMOOTH_SCROLL_FLAG } else { 0 }
+    /// The active vertical scroll engine mode.
+    #[must_use]
+    pub fn scroll_engine_mode(&self) -> ScrollEngineMode {
+        self.load().scroll_engine_mode
+    }
+
+    fn encode(
+        smooth_scroll: bool,
+        vertical_sensitivity: VerticalScrollSensitivity,
+        scroll_engine_mode: ScrollEngineMode,
+    ) -> u16 {
+        let sensitivity = u16::from(u8::from(vertical_sensitivity));
+        debug_assert_eq!(sensitivity & !SENSITIVITY_MASK, 0);
+        sensitivity
+            | if smooth_scroll { SMOOTH_SCROLL_FLAG } else { 0 }
+            | match scroll_engine_mode {
+                ScrollEngineMode::UpstreamMomentum => 0,
+                ScrollEngineMode::OptionsPlus => OPTIONS_PLUS_FLAG,
+            }
     }
 
     fn load(&self) -> ScrollPreferenceSnapshot {
         let encoded = self.encoded.load(Ordering::Relaxed);
-        let raw_sensitivity = encoded & SENSITIVITY_MASK;
+        let raw_sensitivity = u8::try_from(encoded & SENSITIVITY_MASK)
+            .unwrap_or_else(|_| unreachable!("SENSITIVITY_MASK fits in u8"));
         let Ok(vertical_sensitivity) = VerticalScrollSensitivity::try_new(raw_sensitivity) else {
             unreachable!("ScrollPreferences is initialized and published from validated values");
+        };
+        let scroll_engine_mode = if encoded & OPTIONS_PLUS_FLAG != 0 {
+            ScrollEngineMode::OptionsPlus
+        } else {
+            ScrollEngineMode::UpstreamMomentum
         };
         ScrollPreferenceSnapshot {
             smooth_scroll: encoded & SMOOTH_SCROLL_FLAG != 0,
             vertical_sensitivity,
+            scroll_engine_mode,
         }
     }
 }
@@ -128,6 +171,7 @@ struct ScrollInput {
     generation: u64,
     source: ScrollSource,
     impulse: WheelDelta,
+    raw_impulse: WheelDelta,
     output: ScrollOutputMode,
 }
 
@@ -249,6 +293,19 @@ pub struct ScrollInputHandle {
 }
 
 impl ScrollInputHandle {
+    /// Record a middle-button press without blocking so `OptionsPlus` can
+    /// suppress vertical wheel jolts during the 150 ms disturbance window.
+    pub fn on_middle_button(&self) {
+        self.preferences.middle_press.record();
+    }
+
+    /// Whether vertical wheel reports currently fall inside the middle-click
+    /// disturbance window. Lock-free and non-blocking.
+    #[must_use]
+    pub fn middle_press_disturbs(&self) -> bool {
+        self.preferences.middle_press.is_disturbed()
+    }
+
     /// Queue one ordinary wheel impulse from the current OS-hook thread.
     ///
     /// Pixel input, zero/non-finite distance, a full queue, or an unavailable
@@ -264,6 +321,20 @@ impl ScrollInputHandle {
             return false;
         };
         let preferences = self.preferences.load();
+        let impulse = if preferences.scroll_engine_mode == ScrollEngineMode::OptionsPlus
+            && impulse.y != 0.0
+            && self.middle_press_disturbs()
+        {
+            if impulse.x == 0.0 {
+                return true;
+            }
+            WheelDelta {
+                x: impulse.x,
+                y: 0.0,
+            }
+        } else {
+            impulse
+        };
         let Some(scaled) =
             impulse.with_vertical_scale(preferences.vertical_sensitivity.scroll_multiplier())
         else {
@@ -276,7 +347,7 @@ impl ScrollInputHandle {
         } else {
             return false;
         };
-        self.try_enqueue(ScrollSource::current_hook(), scaled, output)
+        self.try_enqueue(ScrollSource::current_hook(), scaled, impulse, output)
     }
 
     /// Queue one diverted thumb-wheel impulse from an active HID++ session.
@@ -304,6 +375,7 @@ impl ScrollInputHandle {
         };
         self.try_enqueue(
             ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+            impulse,
             impulse,
             output,
         )
@@ -333,14 +405,23 @@ impl ScrollInputHandle {
         let Ok(impulse) = WheelDelta::try_from(delta) else {
             return Err(delta);
         };
-        let multiplier = self.preferences.vertical_sensitivity().scroll_multiplier();
+        let preferences = self.preferences.load();
+        let multiplier = preferences.vertical_sensitivity.scroll_multiplier();
         let Some(scaled) = impulse.with_vertical_scale(multiplier) else {
             return Err(delta);
         };
-        let queued = self.accepting.load(Ordering::Acquire)
+        let accepting = self.accepting.load(Ordering::Acquire);
+        if accepting
+            && preferences.scroll_engine_mode == ScrollEngineMode::OptionsPlus
+            && self.middle_press_disturbs()
+        {
+            return Ok(());
+        }
+        let queued = accepting
             && self.try_enqueue(
                 ScrollSource::Hidpp(session.clone(), HidppWheel::Main),
                 scaled,
+                impulse,
                 ScrollOutputMode::Eased {
                     at: Instant::now(),
                     notches: impulse.y,
@@ -354,12 +435,14 @@ impl ScrollInputHandle {
         &self,
         source: ScrollSource,
         impulse: WheelDelta,
+        raw_impulse: WheelDelta,
         output: ScrollOutputMode,
     ) -> bool {
         let input = ScrollInput {
             generation: self.generation.load(Ordering::Acquire),
             source,
             impulse,
+            raw_impulse,
             output,
         };
         match self.commands.try_send(ScrollCommand::Input(input)) {
@@ -511,6 +594,107 @@ impl Drop for ScrollRuntime {
     }
 }
 
+struct WorkerEngines {
+    engine: ScrollEngine,
+    options_plus: OptionsPlusEngine,
+}
+
+impl WorkerEngines {
+    fn new(speed_setting: f64) -> Self {
+        Self {
+            engine: ScrollEngine {
+                report_driven_momentum: cfg!(windows),
+                ..ScrollEngine::default()
+            },
+            options_plus: OptionsPlusEngine::new(speed_setting),
+        }
+    }
+
+    fn cancel_all(&mut self, emit_smooth: &mut impl FnMut(ScrollFrame)) {
+        self.engine.cancel_all(emit_smooth);
+        self.options_plus.reset();
+    }
+
+    fn cancel_session(
+        &mut self,
+        session: &HidppSessionId,
+        emit_smooth: &mut impl FnMut(ScrollFrame),
+    ) {
+        self.engine.cancel_session(session, emit_smooth);
+        self.options_plus.cancel_session(session);
+    }
+
+    fn dispatch_input(
+        &mut self,
+        input: ScrollInput,
+        prefs: ScrollPreferenceSnapshot,
+        preferences: &ScrollPreferences,
+        emit_smooth: &mut impl FnMut(ScrollFrame),
+        emit_direct: &mut impl FnMut(WheelDelta),
+    ) {
+        match input.output_under(prefs.smooth_scroll) {
+            ScrollOutputMode::Smooth { at } => {
+                if prefs.scroll_engine_mode == ScrollEngineMode::OptionsPlus
+                    && matches!(input.source, ScrollSource::OsHook(_))
+                {
+                    if input.raw_impulse.y != 0.0 && !preferences.middle_press.is_disturbed() {
+                        self.options_plus.process(
+                            input.source.clone(),
+                            input.raw_impulse.y,
+                            at,
+                            emit_smooth,
+                        );
+                    }
+                    if input.impulse.x != 0.0 {
+                        self.engine.impulse(
+                            input.source,
+                            WheelDelta {
+                                x: input.impulse.x,
+                                y: 0.0,
+                            },
+                            at,
+                            emit_smooth,
+                        );
+                    }
+                } else {
+                    self.engine
+                        .impulse(input.source, input.impulse, at, emit_smooth);
+                }
+            }
+            ScrollOutputMode::Eased {
+                at,
+                notches,
+                momentum,
+            } => {
+                if prefs.scroll_engine_mode == ScrollEngineMode::OptionsPlus {
+                    if !preferences.middle_press.is_disturbed() {
+                        self.options_plus
+                            .process(input.source, notches, at, emit_smooth);
+                    }
+                } else {
+                    self.engine.wheel_impulse(
+                        input.source,
+                        input.impulse,
+                        notches,
+                        momentum,
+                        at,
+                        emit_smooth,
+                    );
+                }
+            }
+            ScrollOutputMode::Phased { at } => {
+                self.engine
+                    .phased_impulse(input.source, input.impulse, at, emit_smooth);
+            }
+            ScrollOutputMode::Direct => {
+                self.engine.cancel_source(&input.source, emit_smooth);
+                self.options_plus.cancel_source(&input.source);
+                emit_direct(input.impulse);
+            }
+        }
+    }
+}
+
 fn run_worker(
     mut receive: impl FnMut(Option<Instant>) -> Result<ScrollCommand, mpsc::RecvTimeoutError>,
     controls: &mpsc::Receiver<ScrollControl>,
@@ -519,11 +703,11 @@ fn run_worker(
     emit_smooth: &mut impl FnMut(ScrollFrame),
     emit_direct: &mut impl FnMut(WheelDelta),
 ) {
-    let mut engine = ScrollEngine {
-        report_driven_momentum: cfg!(windows),
-        ..ScrollEngine::default()
-    };
-    let mut observed_smoothing = preferences.smooth_scroll_enabled();
+    let initial = preferences.load();
+    let mut engines = WorkerEngines::new(initial.vertical_sensitivity.lo_speed_setting());
+    let mut observed_smoothing = initial.smooth_scroll;
+    let mut observed_engine_mode = initial.scroll_engine_mode;
+    let mut observed_sensitivity = initial.vertical_sensitivity;
     // An overflow-cancelled incarnation stays tombstoned so accepted input that
     // was already queued when control overtook the saturated queue is ignored.
     let mut cancellations = OverflowCancellations::new(shared_generation.load(Ordering::Acquire));
@@ -540,76 +724,56 @@ fn run_worker(
                     if cancelled_generation > cancellations.generation
                         && cancellations.advance_to(shared_generation.load(Ordering::Acquire))
                     {
-                        engine.cancel_all(emit_smooth);
+                        engines.cancel_all(emit_smooth);
                     }
                     if cancellations.cancel(&session, cancelled_generation) {
-                        engine.cancel_session(&session, emit_smooth);
+                        engines.cancel_session(&session, emit_smooth);
                     }
                 }
                 ScrollControl::Shutdown(request) => {
-                    engine.cancel_all(emit_smooth);
+                    engines.cancel_all(emit_smooth);
                     let _ = request.done.send(());
                     return;
                 }
             }
         }
 
-        let command = receive(engine.next_deadline());
+        let command = receive(engines.engine.next_deadline());
 
         // Settings can change while an idle worker waits for input. Observe the
         // new setting after receiving, so a toggle cancels the previous gesture
         // before the first input under the new setting starts another one.
-        let smoothing = preferences.smooth_scroll_enabled();
-        let toggled = smoothing != observed_smoothing;
-        observed_smoothing = smoothing;
-        if cancellations.advance_to(shared_generation.load(Ordering::Acquire)) {
-            // Every accepted command from before the transition carries the
-            // old generation and is rejected below, so its source tombstone
-            // can no longer protect anything. A delayed old-generation control
-            // is also ignored above instead of recreating it.
-            engine.cancel_all(emit_smooth);
-        } else if toggled {
-            engine.cancel_all(emit_smooth);
+        let prefs = preferences.load();
+        let toggled_smoothing = prefs.smooth_scroll != observed_smoothing;
+        let toggled_engine = prefs.scroll_engine_mode != observed_engine_mode;
+        observed_smoothing = prefs.smooth_scroll;
+        observed_engine_mode = prefs.scroll_engine_mode;
+        if prefs.vertical_sensitivity != observed_sensitivity {
+            observed_sensitivity = prefs.vertical_sensitivity;
+            engines
+                .options_plus
+                .set_speed_setting(observed_sensitivity.lo_speed_setting());
+        }
+        if cancellations.advance_to(shared_generation.load(Ordering::Acquire))
+            || toggled_smoothing
+            || toggled_engine
+        {
+            engines.cancel_all(emit_smooth);
         }
 
         match command {
             Ok(ScrollCommand::Input(input)) if cancellations.accepts(&input) => {
-                match input.output_under(smoothing) {
-                    ScrollOutputMode::Smooth { at } => {
-                        engine.impulse(input.source, input.impulse, at, emit_smooth);
-                    }
-                    ScrollOutputMode::Eased {
-                        at,
-                        notches,
-                        momentum,
-                    } => {
-                        engine.wheel_impulse(
-                            input.source,
-                            input.impulse,
-                            notches,
-                            momentum,
-                            at,
-                            emit_smooth,
-                        );
-                    }
-                    ScrollOutputMode::Phased { at } => {
-                        engine.phased_impulse(input.source, input.impulse, at, emit_smooth);
-                    }
-                    ScrollOutputMode::Direct => {
-                        engine.cancel_source(&input.source, emit_smooth);
-                        emit_direct(input.impulse);
-                    }
-                }
+                engines.dispatch_input(input, prefs, preferences, emit_smooth, emit_direct);
             }
             Ok(ScrollCommand::CancelSession(session)) => {
-                engine.cancel_session(&session, emit_smooth);
+                engines.cancel_session(&session, emit_smooth);
             }
             Ok(ScrollCommand::Input(_) | ScrollCommand::Wake) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                engine.advance_due(Instant::now(), emit_smooth);
+                engines.engine.advance_due(Instant::now(), emit_smooth);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                engine.cancel_all(emit_smooth);
+                engines.cancel_all(emit_smooth);
                 return;
             }
         }
@@ -618,7 +782,7 @@ fn run_worker(
 
 #[cfg(test)]
 mod tests {
-    use super::super::PHASED_IDLE;
+    use super::super::{FrameUnit, PHASED_IDLE};
     use super::*;
 
     fn sensitivity(raw: u8) -> VerticalScrollSensitivity {
@@ -629,6 +793,7 @@ mod tests {
         Arc::new(ScrollPreferences::new(
             smooth_scroll,
             self::sensitivity(sensitivity),
+            ScrollEngineMode::UpstreamMomentum,
         ))
     }
 
@@ -912,7 +1077,7 @@ mod tests {
             openlogi_inject::SmoothScrollPhase::Began
         );
 
-        preferences.publish(true, sensitivity(14));
+        preferences.publish(true, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
         input.wake();
         assert_eq!(
             received
@@ -959,7 +1124,11 @@ mod tests {
         waiting
             .recv_timeout(Duration::from_secs(1))
             .expect("worker reaches its idle receive before the setting changes");
-        preferences.publish(!initial_smoothing, sensitivity(14));
+        preferences.publish(
+            !initial_smoothing,
+            sensitivity(14),
+            ScrollEngineMode::UpstreamMomentum,
+        );
         resume.send(()).expect("worker resumes its receive");
         let session = HidppSessionId::with_epoch("mouse-a", 1);
         assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
@@ -1014,7 +1183,11 @@ mod tests {
         let generation = Arc::clone(&input.generation);
         let session = HidppSessionId::with_epoch("mouse-a", 1);
         assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
-        preferences.publish(!initial_smoothing, sensitivity(14));
+        preferences.publish(
+            !initial_smoothing,
+            sensitivity(14),
+            ScrollEngineMode::UpstreamMomentum,
+        );
 
         let (frames, received) = mpsc::channel();
         let worker_preferences = Arc::clone(&preferences);
@@ -1087,6 +1260,7 @@ mod tests {
             generation: 0,
             source: source.clone(),
             impulse: WheelDelta { x, y },
+            raw_impulse: WheelDelta { x, y },
             output,
         };
 
@@ -1139,7 +1313,7 @@ mod tests {
         let session = HidppSessionId::with_epoch("mouse-a", 1);
         assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
         assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0)));
-        preferences.publish(false, sensitivity(14));
+        preferences.publish(false, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
         drop(input);
 
         let mut frames = Vec::new();
@@ -1170,14 +1344,14 @@ mod tests {
         let (input, receiver, _controls) = standalone_input(2, Arc::clone(&preferences));
         assert!(!input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
 
-        preferences.publish(false, sensitivity(7));
+        preferences.publish(false, sensitivity(7), ScrollEngineMode::UpstreamMomentum);
         assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 2.0)));
         assert!(matches!(
             queued_input(&receiver).output,
             ScrollOutputMode::Direct
         ));
 
-        preferences.publish(true, sensitivity(28));
+        preferences.publish(true, sensitivity(28), ScrollEngineMode::UpstreamMomentum);
         assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
         let queued = queued_input(&receiver);
         assert_eq!(queued.impulse, WheelDelta { x: 0.0, y: 2.0 });
@@ -1292,6 +1466,7 @@ mod tests {
             generation,
             source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
             impulse: WheelDelta { x: 0.0, y: 1.0 },
+            raw_impulse: WheelDelta { x: 0.0, y: 1.0 },
             output: ScrollOutputMode::Direct,
         };
         let mut cancellations = OverflowCancellations::new(0);
@@ -1347,6 +1522,7 @@ mod tests {
                 generation: 1,
                 source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
                 impulse: WheelDelta { x: 0.0, y: 1.0 },
+                raw_impulse: WheelDelta { x: 0.0, y: 1.0 },
                 output: ScrollOutputMode::Smooth { at: Instant::now() },
             }))
             .expect("worker command channel remains open");
@@ -1401,6 +1577,7 @@ mod tests {
                 generation,
                 source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
                 impulse: WheelDelta { x: 0.0, y },
+                raw_impulse: WheelDelta { x: 0.0, y },
                 output: ScrollOutputMode::Direct,
             }))
         };
@@ -1523,6 +1700,293 @@ mod tests {
             }
             assert_eq!(phase, openlogi_inject::SmoothScrollPhase::Changed);
         }
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn scroll_preferences_publish_engine_mode_atomically() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        let prefs = ScrollPreferences::new(
+            false,
+            VerticalScrollSensitivity::DEFAULT,
+            ScrollEngineMode::UpstreamMomentum,
+        );
+        for mode in [
+            ScrollEngineMode::UpstreamMomentum,
+            ScrollEngineMode::OptionsPlus,
+        ] {
+            for smooth in [false, true] {
+                for raw in [1, 14, 50, 100] {
+                    prefs.publish(smooth, sensitivity(raw), mode);
+                    assert_eq!(prefs.smooth_scroll_enabled(), smooth);
+                    assert_eq!(prefs.vertical_sensitivity(), sensitivity(raw));
+                    assert_eq!(prefs.scroll_engine_mode(), mode);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_reload_toggles_between_upstream_momentum_and_options_plus() {
+        use openlogi_core::config::ScrollEngineMode;
+        use openlogi_core::scroll::WHEEL_PIXELS_PER_NOTCH;
+
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(14),
+            ScrollEngineMode::UpstreamMomentum,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+        let momentum = openlogi_core::config::MomentumScrolling {
+            enabled: true,
+            ..Default::default()
+        }
+        .resolve();
+
+        // Under UpstreamMomentum, a main-wheel tick produces eased frames using
+        // MomentumScrolling's pixel unit (28 px).
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), momentum)
+            .expect("queued under UpstreamMomentum");
+        let first = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("upstream frame");
+        assert_eq!(
+            first.unit,
+            FrameUnit::Pixels { per_tick: 28.0 },
+            "UpstreamMomentum uses MomentumScrolling's pixel unit"
+        );
+        // Drain any remaining eased frames from that tick.
+        while received.recv_timeout(Duration::from_millis(80)).is_ok() {}
+
+        // Flip to OptionsPlus without restarting the worker.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::OptionsPlus);
+        input.wake();
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), momentum)
+            .expect("queued under OptionsPlus");
+        let lo_frame = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("OptionsPlus immediate pixel frame");
+        assert_eq!(lo_frame.phase, openlogi_inject::SmoothScrollPhase::Changed);
+        assert_eq!(
+            lo_frame.unit,
+            FrameUnit::Pixels {
+                per_tick: WHEEL_PIXELS_PER_NOTCH,
+            }
+        );
+        assert_eq!(lo_frame.delta, WheelDelta { x: 0.0, y: 12.0 });
+        assert!(
+            received.recv_timeout(Duration::from_millis(50)).is_err(),
+            "OptionsPlus emits immediately with no timer/glide frames"
+        );
+
+        // Flip back to UpstreamMomentum and verify eased output resumes.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
+        input.wake();
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), momentum)
+            .expect("queued back under UpstreamMomentum");
+        let back = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("resumed upstream frame");
+        assert_eq!(back.unit, FrameUnit::Pixels { per_tick: 28.0 });
+
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn options_plus_consumes_unscaled_notches_without_doubling_sensitivity() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        // Maximum sensitivity (100) has scroll_multiplier() == 100/14 (~7.14x).
+        // OptionsPlus must pass raw unscaled notches into LoWheelModel (with
+        // lo_speed_setting() = 1.0), so a single isolated tick (gain = 1.0)
+        // emits ~12 px, NOT ~85 px.
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(100),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("main wheel tick queued");
+        let main_frame = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("main wheel frame");
+        assert_eq!(main_frame.delta, WheelDelta { x: 0.0, y: 12.0 });
+
+        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
+        let hook_frame = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("hook vertical frame");
+        assert_eq!(hook_frame.delta, WheelDelta { x: 0.0, y: 12.0 });
+
+        // Rapid burst checks that lo_speed_setting() actually scales speed gain:
+        // MIN (1 -> speed_scalar 0.06) vs MAX (100 -> speed_scalar 1.2) differ.
+        let burst = |sens: u8| -> f64 {
+            prefs.publish(true, sensitivity(sens), ScrollEngineMode::OptionsPlus);
+            input.cancel_hooks();
+            let mut sum = 0.0;
+            for _ in 0..20 {
+                assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
+                thread::sleep(Duration::from_millis(12));
+            }
+            while let Ok(frame) = received.recv_timeout(Duration::from_millis(60)) {
+                sum += frame.delta.y;
+            }
+            sum
+        };
+        let high_total = burst(100);
+        let low_total = burst(1);
+        assert!(
+            high_total > low_total * 2.0,
+            "OptionsPlus speed curve must scale fast bursts: high={high_total}, low={low_total}"
+        );
+
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn options_plus_applies_rebound_guard_on_main_wheel() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(14),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, -1.0), None)
+            .expect("forward tick queued");
+        let fwd = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("forward frame");
+        assert!(fwd.delta.y < 0.0);
+
+        // Sub-notch bounce within 150ms must be swallowed.
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 0.4), None)
+            .expect("bounce tick queued");
+        assert!(
+            received.recv_timeout(Duration::from_millis(50)).is_err(),
+            "sub-notch bounce must be swallowed by WheelReboundGuard"
+        );
+
+        // Exceeding 1.0 notch reverse travel passes through as deliberate reversal.
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 0.8), None)
+            .expect("deliberate reversal queued");
+        let rev = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("deliberate reversal frame");
+        assert!(rev.delta.y > 0.0);
+
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn middle_press_disturbs_suppresses_options_plus_vertical_for_150ms() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(14),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+
+        assert!(!input.middle_press_disturbs());
+        input.on_middle_button();
+        assert!(input.middle_press_disturbs());
+
+        // Vertical main-wheel and hook reports are suppressed (accepted, nothing emitted).
+        assert_eq!(
+            input.try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None),
+            Ok(())
+        );
+        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
+        assert!(
+            received.recv_timeout(Duration::from_millis(40)).is_err(),
+            "vertical reports must be suppressed during middle-press disturbance window"
+        );
+
+        // Horizontal hook reports are not vertical jolts and still pass through.
+        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 0.0)));
+        let horiz = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("horizontal hook frame");
+        assert!(horiz.delta.x > 0.0);
+        while received.recv_timeout(Duration::from_millis(80)).is_ok() {}
+
+        // UpstreamMomentum does not suppress vertical wheel reports on middle click.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
+        input.wake();
+        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
+        let upstream = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("UpstreamMomentum still emits during middle click");
+        assert_eq!(upstream.unit, FrameUnit::Ticks);
+        while received.recv_timeout(Duration::from_millis(80)).is_ok() {}
+
+        // After 150ms window expires, OptionsPlus vertical reports emit again.
+        thread::sleep(Duration::from_millis(160));
+        assert!(!input.middle_press_disturbs());
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::OptionsPlus);
+        input.wake();
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("post-window main wheel queued");
+        let after = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("OptionsPlus emits after 150ms");
+        assert_eq!(after.delta, WheelDelta { x: 0.0, y: 12.0 });
+
         runtime.shutdown();
     }
 }

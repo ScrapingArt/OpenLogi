@@ -229,6 +229,9 @@ impl InputDispatcher {
                 }
             }
             CapturedInput::ButtonDown(button) => {
+                if button == ButtonId::MiddleClick {
+                    self.outputs.scroll.on_middle_button();
+                }
                 if self.start_gshift(session, plan, button) {
                     return;
                 }

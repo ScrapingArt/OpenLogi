@@ -112,3 +112,25 @@ fn czech_pairing_translations_resolve() {
         "Spárováno na pozici 2."
     );
 }
+
+#[test]
+fn scroll_engine_translation_keys_resolve() {
+    let _locale = super::LOCALE_LOCK.lock();
+    rust_i18n::set_locale("en");
+    let covered = |key: &str| rust_i18n::t!(key) != key;
+    for key in [
+        "pointer.scroll_engine",
+        "pointer.scroll_engine_description",
+        "pointer.scroll_engine_upstream",
+        "pointer.scroll_engine_options_plus",
+        "pointer.scroll_engine_options_plus_description",
+    ] {
+        assert!(covered(key), "missing key {key}");
+    }
+    let caption = rust_i18n::t!(
+        "pointer.scroll_engine_follows_general",
+        engine = "Options+ Classic"
+    );
+    assert!(caption.contains("Options+ Classic"));
+    assert!(!caption.contains("%{"));
+}

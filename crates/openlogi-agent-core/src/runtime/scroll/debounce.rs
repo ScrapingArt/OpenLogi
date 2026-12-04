@@ -34,6 +34,7 @@ pub(super) struct WheelReboundGuard {
 }
 
 impl WheelReboundGuard {
+    #[cfg(test)]
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -129,6 +130,7 @@ impl MiddlePressWindow {
     }
 
     /// Clear any active disturbance window without acquiring a lock.
+    #[cfg(test)]
     pub(super) fn reset(&self) {
         self.last_press_encoded.store(0, Ordering::Release);
     }

@@ -7,7 +7,8 @@ use crate::platform::app_icon::AppIconExt as _;
 use gpui_kit::component::ThemeMode;
 use openlogi_core::config::{
     AppIcon, AppSettings, Appearance, AssetSourcePreference, DeviceViewMode, MomentumScrolling,
-    MouseProfileTarget, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    MouseProfileTarget, ScrollEngineMode, ThumbwheelSensitivity, UiScale,
+    VerticalScrollSensitivity,
 };
 use openlogi_core::update_feed::UpdateChannel;
 
@@ -327,6 +328,19 @@ impl AppState {
         self.config
             .edit(|config| config.app_settings.momentum_scrolling = momentum);
         self.persist_and_reload("momentum scrolling");
+        StateEvent::SettingsChanged.into()
+    }
+    /// Persist which scroll engine drives smoothed vertical mouse-wheel output
+    /// and reload the agent so the change takes effect live. An unchanged
+    /// value writes nothing and is still reported; disk failures restore the
+    /// persisted value.
+    pub fn commit_scroll_engine_mode(&mut self, mode: ScrollEngineMode) -> StateEvents {
+        if self.config.app_settings.scroll_engine_mode == mode {
+            return StateEvent::SettingsChanged.into();
+        }
+        self.config
+            .edit(|config| config.app_settings.scroll_engine_mode = mode);
+        self.persist_and_reload("scroll engine mode");
         StateEvent::SettingsChanged.into()
     }
 

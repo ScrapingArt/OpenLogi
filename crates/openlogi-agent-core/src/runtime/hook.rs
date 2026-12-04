@@ -439,6 +439,19 @@ fn scroll_source_may_intercept(from_trackpad: bool, device: Option<&EventDevice>
     !from_trackpad && button_source_may_remap(device)
 }
 
+/// Record a remappable mouse's middle-button press into the lock-free scroll
+/// disturbance window without blocking the event tap.
+fn record_middle_press_if_eligible(
+    id: ButtonId,
+    pressed: bool,
+    device: Option<&EventDevice>,
+    scroll: &ScrollInputHandle,
+) {
+    if pressed && id == ButtonId::MiddleClick && button_source_may_remap(device) {
+        scroll.on_middle_button();
+    }
+}
+
 /// Off-thread worker for bound actions so the tap callback never injects input
 /// or writes a log line. The control is carried only for that log line.
 type QueuedAction = (Action, ActionDispatchTarget, PressControl);
@@ -753,15 +766,18 @@ pub fn start(
                     pressed,
                     device,
                     invalidated_sources,
-                } => handle_button(
-                    id,
-                    pressed,
-                    device.as_ref(),
-                    &invalidated_sources,
-                    &hooks,
-                    &dispatcher,
-                    openlogi_hook::frontmost_safari_pid,
-                ),
+                } => {
+                    record_middle_press_if_eligible(id, pressed, device.as_ref(), &scroll);
+                    handle_button(
+                        id,
+                        pressed,
+                        device.as_ref(),
+                        &invalidated_sources,
+                        &hooks,
+                        &dispatcher,
+                        openlogi_hook::frontmost_safari_pid,
+                    )
+                }
                 MouseEvent::Moved { delta_x, delta_y } => {
                     flow.moved();
                     handle_moved(delta_x, delta_y, &hooks, &dispatcher)

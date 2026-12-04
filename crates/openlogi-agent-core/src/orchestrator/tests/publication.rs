@@ -68,6 +68,28 @@ fn every_inventory_mutator_republishes_what_the_ipc_server_answers() {
 }
 
 #[test]
+fn orchestrator_publishes_scroll_engine_mode_on_init_and_reload() {
+    use openlogi_core::config::ScrollEngineMode;
+
+    let observable = Arc::new(ObservableState::new("test".to_string()));
+    let mut initial = Config::default();
+    initial.app_settings.scroll_engine_mode = ScrollEngineMode::OptionsPlus;
+    let mut orch = Orchestrator::new(initial, observable);
+    assert_eq!(
+        orch.shared.scroll_preferences.scroll_engine_mode(),
+        ScrollEngineMode::OptionsPlus
+    );
+
+    let mut reloaded = Config::default();
+    reloaded.app_settings.scroll_engine_mode = ScrollEngineMode::UpstreamMomentum;
+    orch.reload_config(reloaded);
+    assert_eq!(
+        orch.shared.scroll_preferences.scroll_engine_mode(),
+        ScrollEngineMode::UpstreamMomentum
+    );
+}
+
+#[test]
 fn settings_changes_only_publish_for_online_inventory_routes() {
     let observable = Arc::new(ObservableState::new("test".to_string()));
     let mut orch = Orchestrator::new(Config::default(), observable.clone());

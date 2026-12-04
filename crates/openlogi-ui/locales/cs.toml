@@ -396,6 +396,12 @@ momentum_custom_general_on = "Tato myš má vlastní nastavení. V Nastavení �
 momentum_custom_general_off = "Tato myš má vlastní nastavení. V Nastavení › Obecné je klouzání vypnuté."
 momentum_use_general = "Použít obecná nastavení"
 momentum_override_count = "Myši s vlastním nastavením: %{count}"
+scroll_engine = "Scroll Engine"
+scroll_engine_description = "Choose between OpenLogi's momentum glide engine and the classic Options+ speed curve."
+scroll_engine_upstream = "Upstream Momentum"
+scroll_engine_options_plus = "Options+ Classic"
+scroll_engine_follows_general = "Scroll engine: %{engine} (follows Settings › General)"
+scroll_engine_options_plus_description = "Uses the classic Options+ speed-gain curve directly without free-spin momentum glide."
 
 [actions]
 bind_control = "Přiřadit %{name}"

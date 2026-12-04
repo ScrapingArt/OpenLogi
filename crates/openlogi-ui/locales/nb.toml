@@ -396,6 +396,12 @@ momentum_custom_general_on = "Denne musen har egne innstillinger. I Innstillinge
 momentum_custom_general_off = "Denne musen har egne innstillinger. I Innstillinger › Generelt er gliding av."
 momentum_use_general = "Bruk generelle innstillinger"
 momentum_override_count = "Mus med egne innstillinger: %{count}"
+scroll_engine = "Scroll Engine"
+scroll_engine_description = "Choose between OpenLogi's momentum glide engine and the classic Options+ speed curve."
+scroll_engine_upstream = "Upstream Momentum"
+scroll_engine_options_plus = "Options+ Classic"
+scroll_engine_follows_general = "Scroll engine: %{engine} (follows Settings › General)"
+scroll_engine_options_plus_description = "Uses the classic Options+ speed-gain curve directly without free-spin momentum glide."
 
 [actions]
 bind_control = "Tilordne %{name}"

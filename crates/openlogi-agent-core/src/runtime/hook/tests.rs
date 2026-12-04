@@ -1335,3 +1335,37 @@ fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
     assert_eq!(back(false), EventDisposition::Suppress);
     assert!(owner.shutdown());
 }
+
+#[test]
+fn middle_button_press_from_mouse_records_scroll_disturbance() {
+    use super::super::scroll::{ScrollPreferences, ScrollRuntime};
+    use openlogi_core::config::{ScrollEngineMode, VerticalScrollSensitivity};
+
+    let prefs = Arc::new(ScrollPreferences::new(
+        true,
+        VerticalScrollSensitivity::DEFAULT,
+        ScrollEngineMode::OptionsPlus,
+    ));
+    let mut scroll_runtime = ScrollRuntime::spawn(prefs).expect("spawn scroll worker");
+    let scroll = scroll_runtime.input();
+    let m650 = m650_bluetooth();
+    let trackpad = EventDevice {
+        product_name: Some("Apple Internal Keyboard / Trackpad".into()),
+        ..EventDevice::default()
+    };
+
+    assert!(!scroll.middle_press_disturbs());
+    // Trackpad or button release must not trigger the middle-press window.
+    record_middle_press_if_eligible(ButtonId::MiddleClick, true, Some(&trackpad), &scroll);
+    assert!(!scroll.middle_press_disturbs());
+    record_middle_press_if_eligible(ButtonId::MiddleClick, false, Some(&m650), &scroll);
+    assert!(!scroll.middle_press_disturbs());
+    record_middle_press_if_eligible(ButtonId::Back, true, Some(&m650), &scroll);
+    assert!(!scroll.middle_press_disturbs());
+
+    // Pressing MiddleClick from a remappable mouse activates the window.
+    record_middle_press_if_eligible(ButtonId::MiddleClick, true, Some(&m650), &scroll);
+    assert!(scroll.middle_press_disturbs());
+
+    scroll_runtime.shutdown();
+}

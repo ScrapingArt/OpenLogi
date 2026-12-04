@@ -2356,3 +2356,24 @@ fn coast_completion_waits_for_its_final_distance_to_be_emitted() {
     assert!((distance - 2400.0).abs() < 1e-6);
     assert!(velocity.finished(end));
 }
+
+#[test]
+fn options_plus_pixel_frame_uses_lo_notch_reference_while_glide_keeps_28_px() {
+    use openlogi_core::scroll::WHEEL_PIXELS_PER_NOTCH;
+
+    let options_frame = ScrollFrame::options_plus(wheel(0.0, WHEEL_PIXELS_PER_NOTCH));
+    assert_eq!(options_frame.phase, SmoothScrollPhase::Changed);
+    assert_eq!(
+        options_frame.unit,
+        FrameUnit::Pixels {
+            per_tick: WHEEL_PIXELS_PER_NOTCH
+        }
+    );
+    assert_delta(options_frame.wheel_delta(), wheel(0.0, 1.0));
+
+    let glide_frame = ScrollFrame::momentum(wheel(0.0, 28.0), 42.0);
+    assert_delta(glide_frame.wheel_delta(), wheel(0.0, 1.0));
+
+    let step_frame = ScrollFrame::step(wheel(0.0, 1.0), 42.0);
+    assert_delta(step_frame.wheel_delta(), wheel(0.0, 42.0 / 28.0));
+}
