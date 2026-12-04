@@ -677,6 +677,7 @@ fn gesture_directions(
                         localized_action_label(&action)
                     );
                     MenuRow::new(("inspector-direction", index))
+                        .debug_selector(move || format!("inspector-direction-{direction:?}"))
                         .selected(selected)
                         .role(Role::Button)
                         .aria_label(aria_label)
@@ -1307,7 +1308,7 @@ fn gesture_summary_card(picker: ActionPickerContext<'_>, pal: Palette) -> impl I
         "inspector-current-gesture-summary",
         tr!("actions.current_action"),
         GESTURE_BUTTON_ICON,
-        tr!("actions.five_directions"),
+        tr!("actions.gestures"),
         picker,
         pal,
     )

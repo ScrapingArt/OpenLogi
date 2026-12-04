@@ -973,6 +973,9 @@ impl AppState {
             debug!("wheel-hold requires measured raw-wheel support");
             return events;
         }
+        if self.button_wheel_hold_mode(button) == mode {
+            return events;
+        }
         let Some(key) = self
             .current_record()
             .and_then(DeviceRecord::persistent_config_key)
@@ -988,8 +991,10 @@ impl AppState {
         events
     }
 
-    /// Double-click debounce duration in milliseconds for `button`, falling back
-    /// to [`DEFAULT_DOUBLE_CLICK_TIMEOUT`].
+    /// Double-click debounce duration in milliseconds for `button`, preferring
+    /// an explicit [`MultiClickBinding::debounce_ms`] over the per-button
+    /// `DeviceConfig::button_debounce` fallback and finally
+    /// [`DEFAULT_DOUBLE_CLICK_TIMEOUT`].
     #[must_use]
     pub fn button_debounce_ms(&self, button: ButtonId) -> u32 {
         let default = u32::try_from(DEFAULT_DOUBLE_CLICK_TIMEOUT.as_millis()).unwrap_or(400);
@@ -1000,7 +1005,12 @@ impl AppState {
             return default;
         };
         self.config
-            .button_debounce_ms(key, button)
+            .devices
+            .get(key)
+            .and_then(|device| device.bindings.get(&button))
+            .and_then(Binding::multi_click)
+            .and_then(MultiClickBinding::debounce_ms)
+            .or_else(|| self.config.button_debounce_ms(key, button))
             .unwrap_or(default)
     }
 
@@ -1016,6 +1026,7 @@ impl AppState {
             return events;
         };
         self.config.edit(|config| {
+            clear_multi_click_debounce(config, &key, button);
             config.set_button_debounce(&key, button, debounce_ms);
         });
         self.persist_and_reload("button debounce");
@@ -1034,11 +1045,23 @@ impl AppState {
             return events;
         };
         self.config.edit(|config| {
+            clear_multi_click_debounce(config, &key, button);
             config.clear_button_debounce(&key, button);
         });
         self.persist_and_reload("button debounce");
         events
     }
+}
+
+fn clear_multi_click_debounce(config: &mut Config, key: &str, button: ButtonId) {
+    let Some(Binding::MultiClick(mc)) = config
+        .devices
+        .get_mut(key)
+        .and_then(|device| device.bindings.get_mut(&button))
+    else {
+        return;
+    };
+    *mc = mc.clone().with_debounce(None);
 }
 
 struct TriggerParts {

@@ -1310,7 +1310,7 @@ fn the_longest_translated_value_wraps_to_three_lines(cx: &mut TestAppContext) {
         tr!("actions.back_button_4"),
         tr!("actions.forward_button_5"),
         tr!("pointer.cycle_dpi_presets"),
-        tr!("actions.five_directions"),
+        tr!("actions.gestures"),
         longest.clone(),
     ];
     let cx = cx.add_empty_window();
@@ -1736,6 +1736,60 @@ fn gesture_inspector_exposes_debounce_control(cx: &mut TestAppContext) {
                 .unwrap()
                 .button_debounce_ms(ButtonId::Back),
             450
+        );
+    });
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn gesture_button_label_shows_gestures_and_allows_double_click_and_hold_rows(
+    cx: &mut TestAppContext,
+) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+
+    let label = binding_label_for_control(
+        MouseControlId::Button(ButtonId::GestureButton),
+        &std::collections::BTreeMap::new(),
+        &[ButtonId::GestureButton],
+    );
+    assert_eq!(label.text, tr!("actions.gestures"));
+
+    let mut config = Config::ephemeral();
+    config.set_gesture_mode(crate::state::tests::KNOWN_MOUSE_KEY, ButtonId::Back, true);
+    let (view, cx) = wheel_hold_view(cx, true, config, ButtonId::Back);
+    cx.simulate_resize(size(px(1200.), px(4000.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(cx.debug_bounds("inspector-direction-DoubleClick").is_some());
+    assert!(cx.debug_bounds("inspector-direction-Hold").is_some());
+
+    // Select DoubleClick row and commit Copy.
+    click_picker_control(cx, "inspector-direction-DoubleClick");
+    click_picker_control(cx, "inspector-current-action");
+    click_picker_control(cx, "inspector-gesture-action-Copy");
+    cx.update(|_, cx| {
+        let maps = AppState::try_read(cx).unwrap().current_gesture_maps();
+        let gesture_map = maps.get(&ButtonId::Back).expect("Back gesture map present");
+        assert_eq!(
+            gesture_map.get(&GestureDirection::DoubleClick),
+            Some(&Action::Copy)
+        );
+    });
+
+    // Select Hold row and commit Paste.
+    click_picker_control(cx, "inspector-direction-Hold");
+    click_picker_control(cx, "inspector-current-action");
+    click_picker_control(cx, "inspector-gesture-action-Paste");
+    cx.update(|_, cx| {
+        let maps = AppState::try_read(cx).unwrap().current_gesture_maps();
+        let gesture_map = maps.get(&ButtonId::Back).expect("Back gesture map present");
+        assert_eq!(
+            gesture_map.get(&GestureDirection::Hold),
+            Some(&Action::Paste)
         );
     });
 

@@ -722,8 +722,9 @@ fn trigger_binding_commit_and_clear_preserves_slots_debounce_and_wheel_hold() {
     assert_eq!(double, None);
     assert_eq!(hold, None);
 
-    // 4. Configure Wheel-Hold mode
+    // 4. Configure Wheel-Hold mode (including idempotent re-commit).
     let back_btn = ButtonId::Back;
+    let _ = state.commit_wheel_hold_mode(back_btn, Some(HeldWheel::Zoom));
     let _ = state.commit_wheel_hold_mode(back_btn, Some(HeldWheel::Zoom));
     assert_eq!(
         state.button_wheel_hold_mode(back_btn),
@@ -791,5 +792,75 @@ fn button_debounce_configuration_persists_and_clears() {
         state.config.button_debounce_ms("2b042", btn),
         None,
         "clearing debounce removes the stored per-button override"
+    );
+}
+
+#[test]
+fn multi_click_debounce_override_is_read_updated_and_cleared() {
+    use openlogi_core::binding::{Action, Binding, ButtonId, MultiClickBinding};
+
+    let mut state = test_mouse_state();
+    let btn = ButtonId::Forward;
+
+    state.config.edit(|cfg| {
+        cfg.set_binding(
+            "2b042",
+            btn,
+            Binding::MultiClick(
+                MultiClickBinding::with_triple_and_hold(
+                    Action::Copy,
+                    Action::Paste,
+                    Some(Action::Undo),
+                    Some(Action::Cut),
+                )
+                .with_debounce(Some(225)),
+            ),
+        );
+    });
+
+    assert_eq!(
+        state.button_debounce_ms(btn),
+        225,
+        "button_debounce_ms must prefer MultiClickBinding::debounce_ms"
+    );
+
+    let _ = state.commit_button_debounce(btn, 300);
+    assert_eq!(state.button_debounce_ms(btn), 300);
+    assert_eq!(state.config.button_debounce_ms("2b042", btn), Some(300));
+    assert_eq!(
+        state
+            .config
+            .stored_bindings("2b042")
+            .get(&btn)
+            .and_then(Binding::multi_click)
+            .and_then(MultiClickBinding::debounce_ms),
+        None,
+        "commit_button_debounce clears MultiClickBinding::debounce_ms so DeviceConfig::button_debounce takes effect"
+    );
+
+    // Re-seed MultiClickBinding::debounce_ms and verify clear_button_debounce clears both.
+    state.config.edit(|cfg| {
+        cfg.set_binding(
+            "2b042",
+            btn,
+            Binding::MultiClick(
+                MultiClickBinding::new(Action::Copy, Action::Paste).with_debounce(Some(225)),
+            ),
+        );
+    });
+    assert_eq!(state.button_debounce_ms(btn), 225);
+
+    let _ = state.clear_button_debounce(btn);
+    assert_eq!(state.button_debounce_ms(btn), 400);
+    assert_eq!(state.config.button_debounce_ms("2b042", btn), None);
+    assert_eq!(
+        state
+            .config
+            .stored_bindings("2b042")
+            .get(&btn)
+            .and_then(Binding::multi_click)
+            .and_then(MultiClickBinding::debounce_ms),
+        None,
+        "clear_button_debounce clears MultiClickBinding::debounce_ms to None"
     );
 }

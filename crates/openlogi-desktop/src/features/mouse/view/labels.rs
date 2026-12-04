@@ -328,7 +328,7 @@ pub(super) fn binding_label_for_control(
         .is_some_and(|button| gesture_buttons.contains(&button))
     {
         return BindingLabel {
-            text: tr!("actions.five_directions"),
+            text: tr!("actions.gestures"),
             icon: Some(GESTURE_BUTTON_ICON),
         };
     }
