@@ -718,6 +718,9 @@ mod tests {
         use gpui::Modifiers;
         use openlogi_core::config::ScrollEngineMode;
 
+        let _locale = crate::services::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+
         cx.update(|cx| {
             gpui_kit::init(cx);
             theme::register_builtin_themes(cx);
@@ -738,9 +741,10 @@ mod tests {
             cx.add_window_view(|_, cx| MomentumPanel::new(MomentumScope::General, cx));
         visual.update(|window, cx| window.draw(cx).clear(cx));
 
-        let upstream_btn = visual
-            .debug_bounds("scroll-engine-upstream")
-            .expect("General scope renders Upstream Momentum segment");
+        assert!(
+            visual.debug_bounds("scroll-engine-upstream").is_some(),
+            "General scope renders Upstream Momentum segment"
+        );
         let options_plus_btn = visual
             .debug_bounds("scroll-engine-options-plus")
             .expect("General scope renders Options+ Classic segment");
@@ -767,6 +771,9 @@ mod tests {
             "Scroll Engine selector stays visible"
         );
 
+        let upstream_btn = visual
+            .debug_bounds("scroll-engine-upstream")
+            .expect("Scroll Engine Upstream segment stays visible");
         visual.simulate_click(upstream_btn.center(), Modifiers::default());
         visual.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -787,6 +794,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use openlogi_core::config::ScrollEngineMode;
+
+        let _locale = crate::services::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
 
         cx.update(|cx| {
             gpui_kit::init(cx);

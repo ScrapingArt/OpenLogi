@@ -1,7 +1,9 @@
 //! Persisting a change: the rollback on a read-only config and the agent reload that follows.
 
 use super::*;
-use openlogi_core::config::{ConfigEdit, ConfigFile, ConfigRevision, MouseProfileTarget};
+use openlogi_core::config::{
+    ConfigEdit, ConfigFile, ConfigRevision, MouseProfileTarget, ScrollEngineMode,
+};
 use openlogi_core::update_feed::UpdateChannel;
 
 #[test]
@@ -15,6 +17,7 @@ fn read_only_config_rolls_back_mutations_and_does_not_reload_agent() {
 
     let _ = state.commit_thumbwheel_sensitivity(ThumbwheelSensitivity::from_rounded(50.0));
     let _ = state.commit_smooth_scroll(true);
+    let _ = state.commit_scroll_engine_mode(ScrollEngineMode::OptionsPlus);
     let _ = state.commit_vertical_scroll_sensitivity(VerticalScrollSensitivity::from_rounded(7.0));
     let _ = state.commit_mouse_profile_target(MouseProfileTarget::Focused);
     let _ = state.commit_lock_key_notifications(false);
@@ -25,6 +28,10 @@ fn read_only_config_rolls_back_mutations_and_does_not_reload_agent() {
         ThumbwheelSensitivity::DEFAULT
     );
     assert!(!state.app_settings().smooth_scroll);
+    assert_eq!(
+        state.app_settings().scroll_engine_mode,
+        ScrollEngineMode::UpstreamMomentum
+    );
     assert_eq!(
         state.app_settings().vertical_scroll_sensitivity,
         VerticalScrollSensitivity::DEFAULT
@@ -37,6 +44,64 @@ fn read_only_config_rolls_back_mutations_and_does_not_reload_agent() {
     assert!(state.app_settings().animate_desktop_switch);
     assert_eq!(state.config_issue(), Some("invalid config"));
     assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn scroll_engine_mode_persists_and_reloads_only_when_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(openlogi_core::paths::CONFIG_FILE);
+    let (config, file) = ConfigFile::load_from_path(&path).unwrap();
+    let resolver = AssetResolver::new();
+    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        persistence: ConfigPersistence::UserFile(file),
+        ..Sources::in_memory(config, &resolver, commands)
+    });
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(crate::services::ipc::Command::LoadConfig(_))
+    ));
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        state.app_settings().scroll_engine_mode,
+        ScrollEngineMode::UpstreamMomentum
+    );
+
+    for mode in [
+        ScrollEngineMode::OptionsPlus,
+        ScrollEngineMode::UpstreamMomentum,
+    ] {
+        assert_eq!(
+            state.commit_scroll_engine_mode(mode),
+            [StateEvent::SettingsChanged]
+        );
+        assert_eq!(state.app_settings().scroll_engine_mode, mode);
+        assert_eq!(
+            Config::load_from_path(&path)
+                .unwrap()
+                .app_settings
+                .scroll_engine_mode,
+            mode
+        );
+        let Ok(crate::services::ipc::Command::ReloadConfig(reload)) = receiver.try_recv() else {
+            panic!("a save reloads the agent");
+        };
+        assert_eq!(
+            reload.revision,
+            ConfigRevision::of(&std::fs::read_to_string(&path).unwrap()),
+            "the reload names the revision of the file the save wrote"
+        );
+        assert!(receiver.try_recv().is_err());
+
+        assert_eq!(
+            state.commit_scroll_engine_mode(mode),
+            [StateEvent::SettingsChanged]
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "an unchanged setting must not reload"
+        );
+    }
 }
 
 #[test]

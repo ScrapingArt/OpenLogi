@@ -321,7 +321,8 @@ impl ScrollInputHandle {
             return false;
         };
         let preferences = self.preferences.load();
-        let impulse = if preferences.scroll_engine_mode == ScrollEngineMode::OptionsPlus
+        let impulse = if preferences.smooth_scroll
+            && preferences.scroll_engine_mode == ScrollEngineMode::OptionsPlus
             && impulse.y != 0.0
             && self.middle_press_disturbs()
         {
@@ -782,7 +783,7 @@ fn run_worker(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FrameUnit, PHASED_IDLE};
+    use super::super::{FrameKind, FrameUnit, PHASED_IDLE};
     use super::*;
 
     fn sensitivity(raw: u8) -> VerticalScrollSensitivity {
@@ -1807,6 +1808,168 @@ mod tests {
     }
 
     #[test]
+    fn live_reload_cancels_inflight_upstream_glide_on_flip() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(14),
+            ScrollEngineMode::UpstreamMomentum,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+        let momentum = openlogi_core::config::MomentumScrolling {
+            enabled: true,
+            glide_ms: 1500,
+            ..Default::default()
+        }
+        .resolve();
+
+        // Drive an active free-spin glide under UpstreamMomentum until Glide frames appear.
+        let mut saw_glide = false;
+        for _ in 0..40 {
+            input
+                .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0), momentum)
+                .expect("queued under UpstreamMomentum");
+            thread::sleep(Duration::from_millis(8));
+            while let Ok(frame) = received.try_recv() {
+                if frame.kind == FrameKind::Glide {
+                    saw_glide = true;
+                }
+            }
+            if saw_glide {
+                break;
+            }
+        }
+        assert!(
+            saw_glide,
+            "expected in-flight UpstreamMomentum glide frames before flip"
+        );
+
+        // Flip to OptionsPlus while the glide is still in flight; the worker must cancel
+        // the glide immediately rather than continuing to coast for 1500 ms.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::OptionsPlus);
+        input.wake();
+        thread::sleep(Duration::from_millis(30));
+        while received.try_recv().is_ok() {}
+        assert!(
+            received.recv_timeout(Duration::from_millis(80)).is_err(),
+            "in-flight UpstreamMomentum glide must stop immediately on flip to OptionsPlus"
+        );
+
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn live_reload_resets_options_plus_wheel_state_across_round_trip() {
+        use openlogi_core::config::ScrollEngineMode;
+        use openlogi_core::scroll::WHEEL_PIXELS_PER_NOTCH;
+
+        let prefs = Arc::new(ScrollPreferences::new(
+            true,
+            sensitivity(14),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            Arc::clone(&prefs),
+            move |frame| {
+                frames.send(frame).expect("frame receiver remains open");
+            },
+            |_| {},
+        )
+        .expect("spawn scroll worker");
+        let input = runtime.input();
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+
+        // Prime OptionsPlus state: +1.0 notch leaves ~0.963 px remainder in LoWheelModel
+        // and records forward direction in WheelReboundGuard.
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("first OptionsPlus tick");
+        let first_lo = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first OptionsPlus frame");
+        assert_eq!(first_lo.delta, WheelDelta { x: 0.0, y: 12.0 });
+        assert_eq!(
+            first_lo.unit,
+            FrameUnit::Pixels {
+                per_tick: WHEEL_PIXELS_PER_NOTCH
+            }
+        );
+
+        // Round-trip OptionsPlus -> UpstreamMomentum (confirmed by receiving an upstream
+        // frame) -> OptionsPlus within 150 ms. LoWheelModel remainder/EMA must reset so
+        // another +1.0 notch emits 12 px again instead of carrying the ~0.963 px remainder.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("round-trip upstream tick");
+        let upstream_frame = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker observed UpstreamMomentum");
+        assert_eq!(upstream_frame.unit, FrameUnit::Ticks);
+        while received.recv_timeout(Duration::from_millis(80)).is_ok() {}
+
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::OptionsPlus);
+        input.wake();
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("post-round-trip OptionsPlus +1.0 tick");
+        let second_lo = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("post-round-trip OptionsPlus frame");
+        assert_eq!(
+            second_lo.delta,
+            WheelDelta { x: 0.0, y: 12.0 },
+            "LoWheelModel remainder/EMA must reset across mode round-trip"
+        );
+
+        // Prime WheelReboundGuard with +1.0 above, round-trip quickly (<150 ms), and send
+        // a sub-notch -0.4 tick: if WheelReboundGuard reset, it passes through instead of
+        // being swallowed as a mechanical stop bounce.
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::UpstreamMomentum);
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
+            .expect("second round-trip upstream tick");
+        let _ = received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker observed second UpstreamMomentum");
+        while received.try_recv().is_ok() {}
+
+        prefs.publish(true, sensitivity(14), ScrollEngineMode::OptionsPlus);
+        input.wake();
+        input
+            .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, -0.4), None)
+            .expect("post-round-trip sub-notch reverse tick");
+        let reverse_lo = loop {
+            let frame = received
+                .recv_timeout(Duration::from_secs(1))
+                .expect("WheelReboundGuard must reset across mode round-trip");
+            if frame.kind == FrameKind::OptionsPlus {
+                break frame;
+            }
+            assert_eq!(frame.phase, openlogi_inject::SmoothScrollPhase::Cancelled);
+        };
+        assert!(
+            reverse_lo.delta.y < 0.0,
+            "expected unguarded negative pixels after reset, got {:?}",
+            reverse_lo.delta
+        );
+
+        runtime.shutdown();
+    }
+
+    #[test]
     fn options_plus_consumes_unscaled_notches_without_doubling_sensitivity() {
         use openlogi_core::config::ScrollEngineMode;
 
@@ -1988,5 +2151,48 @@ mod tests {
         assert_eq!(after.delta, WheelDelta { x: 0.0, y: 12.0 });
 
         runtime.shutdown();
+    }
+
+    #[test]
+    fn middle_press_does_not_suppress_or_strip_hook_when_smooth_scroll_is_off() {
+        use openlogi_core::config::ScrollEngineMode;
+
+        // Default sensitivity (14): OptionsPlus + smooth_scroll = false + active middle press
+        // must pass vertical ticks natively (return false) rather than suppressing them.
+        let default_prefs = Arc::new(ScrollPreferences::new(
+            false,
+            sensitivity(14),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (default_input, default_rx, _controls) = standalone_input(4, default_prefs);
+        default_input.on_middle_button();
+        assert!(default_input.middle_press_disturbs());
+        assert!(
+            !default_input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)),
+            "unsmoothed native vertical hook tick must not be suppressed under OptionsPlus"
+        );
+        assert!(default_rx.try_recv().is_err());
+
+        // Non-default sensitivity (7, multiplier 0.5): OptionsPlus + smooth_scroll = false +
+        // active middle press must still scale vertical distance for Direct output, including
+        // diagonal (x != 0, y != 0) impulses.
+        let scaled_prefs = Arc::new(ScrollPreferences::new(
+            false,
+            sensitivity(7),
+            ScrollEngineMode::OptionsPlus,
+        ));
+        let (scaled_input, scaled_rx, _controls) = standalone_input(4, scaled_prefs);
+        scaled_input.on_middle_button();
+        assert!(scaled_input.middle_press_disturbs());
+
+        assert!(scaled_input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 2.0)));
+        let vertical = queued_input(&scaled_rx);
+        assert_eq!(vertical.impulse, WheelDelta { x: 0.0, y: 1.0 });
+        assert!(matches!(vertical.output, ScrollOutputMode::Direct));
+
+        assert!(scaled_input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 2.0)));
+        let diagonal = queued_input(&scaled_rx);
+        assert_eq!(diagonal.impulse, WheelDelta { x: 1.0, y: 1.0 });
+        assert!(matches!(diagonal.output, ScrollOutputMode::Direct));
     }
 }
