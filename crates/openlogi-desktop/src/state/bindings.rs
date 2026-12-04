@@ -375,9 +375,9 @@ impl AppState {
     /// map for the currently selected device — in whichever profile
     /// [`AppState::editing_app`] has open.
     ///
-    /// In the global profile a long-press button keeps its long action and a
-    /// wheel-hold button keeps holding the wheel: the picked action replaces
-    /// only the short or click action.
+    /// In the global profile a long-press, wheel-hold, or multi-click button
+    /// keeps its secondary triggers and wheel behavior: the picked action
+    /// replaces only the primary short or click action.
     ///
     /// Disk failures restore the persisted projection and surface a config
     /// error instead of crashing the UI thread.
@@ -411,9 +411,23 @@ impl AppState {
                     Some(Binding::LongPress(binding)) => {
                         Binding::LongPress(LongPressBinding::new(action, binding.long().clone()))
                     }
-                    Some(Binding::WheelHold(_)) => {
-                        Binding::WheelHold(WheelHoldBinding::horizontal_scroll(action))
-                    }
+                    Some(Binding::WheelHold(binding)) => match binding.wheel() {
+                        openlogi_core::binding::HeldWheel::HorizontalScroll => {
+                            Binding::WheelHold(WheelHoldBinding::horizontal_scroll(action))
+                        }
+                        openlogi_core::binding::HeldWheel::Zoom => {
+                            Binding::WheelHold(WheelHoldBinding::zoom(action))
+                        }
+                    },
+                    Some(Binding::MultiClick(binding)) => Binding::MultiClick(
+                        openlogi_core::binding::MultiClickBinding::with_triple_and_hold(
+                            action,
+                            binding.double().clone(),
+                            binding.triple().cloned(),
+                            binding.hold().cloned(),
+                        )
+                        .with_debounce(binding.debounce_ms()),
+                    ),
                     _ => Binding::Single(action),
                 };
                 config.set_binding(&key, button, binding);

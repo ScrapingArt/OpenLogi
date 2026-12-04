@@ -109,6 +109,66 @@ fn per_app_action_edits_leave_the_global_long_press_intact() {
 }
 
 #[test]
+fn picking_a_short_action_preserves_multi_click_with_debounce_and_wheel_hold_zoom() {
+    use openlogi_core::binding::{MultiClickBinding, WheelHoldBinding};
+
+    let mut config = Config::ephemeral();
+    config.set_binding(
+        KNOWN_MOUSE_KEY,
+        ButtonId::Forward,
+        Binding::MultiClick(
+            MultiClickBinding::with_triple_and_hold(
+                Action::Copy,
+                Action::SmartZoom,
+                Some(Action::Cut),
+                Some(Action::MissionControl),
+            )
+            .with_debounce(Some(220)),
+        ),
+    );
+    config.set_binding(
+        KNOWN_MOUSE_KEY,
+        ButtonId::Back,
+        Binding::WheelHold(WheelHoldBinding::zoom(Action::MouseBack)),
+    );
+
+    let resolver = AssetResolver::new();
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
+        ..Sources::in_memory(config, &resolver, commands)
+    });
+
+    let _ = state.commit_binding(ButtonId::Forward, Action::Paste);
+    assert_eq!(
+        state
+            .config
+            .stored_bindings(KNOWN_MOUSE_KEY)
+            .get(&ButtonId::Forward),
+        Some(&Binding::MultiClick(
+            MultiClickBinding::with_triple_and_hold(
+                Action::Paste,
+                Action::SmartZoom,
+                Some(Action::Cut),
+                Some(Action::MissionControl),
+            )
+            .with_debounce(Some(220))
+        ))
+    );
+
+    let _ = state.commit_binding(ButtonId::Back, Action::Screenshot);
+    assert_eq!(
+        state
+            .config
+            .stored_bindings(KNOWN_MOUSE_KEY)
+            .get(&ButtonId::Back),
+        Some(&Binding::WheelHold(WheelHoldBinding::zoom(
+            Action::Screenshot
+        )))
+    );
+}
+
+#[test]
 fn failed_short_action_save_restores_both_long_press_actions() {
     let mut config = Config::ephemeral();
     let binding = Binding::LongPress(LongPressBinding::new(Action::Copy, Action::MissionControl));

@@ -1072,6 +1072,30 @@ pub fn post_live_space_drag(progress: f64, phase: LiveDragPhase) {
     }
 }
 
+/// Post a trackpad magnification (pinch-to-zoom) delta on macOS.
+///
+/// Non-finite values are ignored at this I/O boundary. No-op on Linux and
+/// Windows.
+pub fn post_magnification(delta: f64) {
+    if !delta.is_finite() {
+        return;
+    }
+    cfg_select! {
+        target_os = "macos" => {
+            macos::post_magnification(delta);
+        }
+        target_os = "linux" => {
+            linux::post_magnification(delta);
+        }
+        target_os = "windows" => {
+            windows::post_magnification(delta);
+        }
+        _ => {
+            let _ = delta;
+        }
+    }
+}
+
 /// Lifecycle phase of one synthetic smooth-scroll frame.
 ///
 /// Part of the runtime contract — the motion engine emits a balanced

@@ -3,6 +3,7 @@
 //! which held wheel-hold button the raw wheel belongs to.
 
 use std::num::NonZeroU8;
+use std::time::Instant;
 
 use openlogi_core::binding::{ButtonId, GestureDirection, SwipeAccumulator};
 use tokio::sync::mpsc;
@@ -44,9 +45,16 @@ enum HoldState {
 }
 
 /// Begin a hold for `cid`, its swipe accumulator started fresh.
-fn begin_hold(cid: u16, button: ButtonId, overlap: bool, skip_first_raw_xy: bool) -> HoldState {
+fn begin_hold(
+    cid: u16,
+    button: ButtonId,
+    overlap: bool,
+    skip_first_raw_xy: bool,
+    last_click: Option<Instant>,
+) -> HoldState {
     let mut swipe = SwipeAccumulator::default();
     swipe.begin();
+    swipe.set_last_click(last_click);
     HoldState::Holding {
         cid,
         button,
@@ -62,6 +70,8 @@ fn begin_hold(cid: u16, button: ButtonId, overlap: bool, skip_first_raw_xy: bool
 pub(super) struct CaptureAccum {
     /// The hold owning raw-XY motion, if any (see [`HoldState`]).
     hold: HoldState,
+    /// Last click timestamp per button for double-click detection across holds.
+    last_click: Option<(ButtonId, Instant)>,
     /// The armed gesture sources held in the last event, for edge detection:
     /// a source not previously held that becomes the holder is a fresh touch
     /// (its first raw-XY sample is then stale and discarded).
@@ -81,6 +91,14 @@ impl CaptureAccum {
     pub(super) fn backdate_hold_for_test(&mut self) {
         if let HoldState::Holding { swipe, .. } = &mut self.hold {
             swipe.backdate_hold_for_test();
+        }
+    }
+
+    /// Test-only seam mirroring [`SwipeAccumulator::backdate_for_hold_test`]
+    /// for the current hold. A no-op while idle.
+    pub(super) fn backdate_for_hold_test(&mut self) {
+        if let HoldState::Holding { swipe, .. } = &mut self.hold {
+            swipe.backdate_for_hold_test();
         }
     }
 }
@@ -120,108 +138,162 @@ impl CaptureAccum {
     ) {
         match event {
             RawControlEvent::DivertedButtons(cids) => {
-                // The swipe accumulator belongs to the gesture-mode diverts:
-                // raw-XY, or plain for a source without raw XY, whose holds
-                // never move and so always end as a click.
-                // When a gesture-source control is instead diverted as a plain
-                // button (a single binding, not gesture mode), its press must flow
-                // through the `button_cids` loop only — not also emit a click.
-                let held: Vec<(u16, ButtonId)> = gesture_cids
-                    .iter()
-                    .filter(|cid| cids.contains(cid))
-                    .filter_map(|&cid| gesture_source_button(cid).map(|b| (cid, b)))
-                    .chain(
-                        gesture_button_cids
-                            .iter()
-                            .copied()
-                            .filter(|(cid, _)| cids.contains(cid)),
-                    )
-                    .collect();
-                self.hold = match std::mem::take(&mut self.hold) {
-                    // The holder is still down. While a second armed source is
-                    // held alongside it, unattributed raw-XY motion is dropped
-                    // (see [`HoldState::Holding::overlap`]).
-                    HoldState::Holding {
-                        cid,
-                        button,
-                        swipe,
-                        skip_first_raw_xy,
-                        ..
-                    } if cids.contains(&cid) => HoldState::Holding {
-                        cid,
-                        button,
-                        swipe,
-                        overlap: held.len() > 1,
-                        skip_first_raw_xy,
-                    },
-                    previous => {
-                        // No holder, or the holder released: a released hold that
-                        // never committed a direction is a plain click...
-                        if let HoldState::Holding {
-                            button, mut swipe, ..
-                        } = previous
-                            && swipe.end()
-                        {
-                            debug!(%button, "gesture click");
-                            let _ =
-                                sink.send(CapturedInput::Gesture(button, GestureDirection::Click));
-                        }
-                        // ...and the first still-held source begins (or takes
-                        // over) the hold. A source not down in the previous event
-                        // is a fresh touch, so its stale first sample is
-                        // discarded; one that was already held has had that
-                        // sample dropped during the overlap.
-                        match held.first() {
-                            Some(&(cid, button)) => begin_hold(
-                                cid,
-                                button,
-                                held.len() > 1,
-                                !self.gestures_down.contains(&cid),
-                            ),
-                            None => HoldState::Idle,
-                        }
-                    }
-                };
-                // Gesture semantics stay separate from the physical lifecycle:
-                // click/swipe remains one completed action, while every armed
-                // source also contributes one rising and one falling edge to the
-                // shared button runtime.
-                for &cid in &self.gestures_down {
-                    if !held.iter().any(|(held_cid, _)| *held_cid == cid)
-                        && let Some(button) = captured_gesture_button(cid, gesture_button_cids)
-                    {
-                        let _ = sink.send(CapturedInput::ButtonUp(button));
-                    }
-                }
-                for &(cid, button) in &held {
-                    if !self.gestures_down.contains(&cid) {
-                        let _ = sink.send(CapturedInput::ButtonDown(button));
-                    }
-                }
-                self.gestures_down = held.into_iter().map(|(cid, _)| cid).collect();
-
-                let dpi_down = dpi_cids.iter().any(|cid| cids.contains(cid));
-                if dpi_down && !self.dpi_down {
-                    let _ = sink.send(CapturedInput::ButtonDown(ButtonId::DpiToggle));
-                } else if !dpi_down && self.dpi_down {
-                    let _ = sink.send(CapturedInput::ButtonUp(ButtonId::DpiToggle));
-                }
-                self.dpi_down = dpi_down;
-
-                for &(cid, button) in button_cids {
-                    let down = cids.contains(&cid);
-                    let was_down = self.buttons_down.contains(&cid);
-                    if down && !was_down {
-                        let _ = sink.send(CapturedInput::ButtonDown(button));
-                        self.buttons_down.push(cid);
-                    } else if !down && was_down {
-                        let _ = sink.send(CapturedInput::ButtonUp(button));
-                        self.buttons_down.retain(|&c| c != cid);
-                    }
-                }
+                self.on_diverted_buttons(
+                    cids,
+                    gesture_cids,
+                    dpi_cids,
+                    gesture_button_cids,
+                    button_cids,
+                    sink,
+                );
             }
             RawControlEvent::RawXy { dx, dy } => {
                 self.on_raw_xy(dx, dy, sink);
+            }
+        }
+    }
+
+    fn on_diverted_buttons(
+        &mut self,
+        cids: [u16; 4],
+        gesture_cids: &[u16],
+        dpi_cids: &[u16],
+        gesture_button_cids: &[(u16, ButtonId)],
+        button_cids: &[(u16, ButtonId)],
+        sink: &mpsc::UnboundedSender<CapturedInput>,
+    ) {
+        // The swipe accumulator belongs to the gesture-mode diverts:
+        // raw-XY, or plain for a source without raw XY, whose holds
+        // never move and so always end as a click.
+        // When a gesture-source control is instead diverted as a plain
+        // button (a single binding, not gesture mode), its press must flow
+        // through the `button_cids` loop only — not also emit a click.
+        let held: Vec<(u16, ButtonId)> = gesture_cids
+            .iter()
+            .filter(|cid| cids.contains(cid))
+            .filter_map(|&cid| gesture_source_button(cid).map(|b| (cid, b)))
+            .chain(
+                gesture_button_cids
+                    .iter()
+                    .copied()
+                    .filter(|(cid, _)| cids.contains(cid)),
+            )
+            .collect();
+        self.hold = match std::mem::take(&mut self.hold) {
+            // The holder is still down. While a second armed source is
+            // held alongside it, unattributed raw-XY motion is dropped
+            // (see [`HoldState::Holding::overlap`]).
+            HoldState::Holding {
+                cid,
+                button,
+                swipe,
+                skip_first_raw_xy,
+                ..
+            } if cids.contains(&cid) => HoldState::Holding {
+                cid,
+                button,
+                swipe,
+                overlap: held.len() > 1,
+                skip_first_raw_xy,
+            },
+            previous => {
+                // No holder, or the holder released: a released hold that
+                // never committed a direction resolves on release (Click,
+                // DoubleClick, or Hold)...
+                if let HoldState::Holding {
+                    button, mut swipe, ..
+                } = previous
+                {
+                    if let Some(dir) = swipe.end_direction() {
+                        debug!(%button, ?dir, "gesture release");
+                        if dir == GestureDirection::Click {
+                            self.last_click =
+                                Some((button, swipe.last_click().unwrap_or_else(Instant::now)));
+                        } else {
+                            self.last_click = None;
+                        }
+                        let _ = sink.send(CapturedInput::Gesture(button, dir));
+                    } else {
+                        self.last_click = None;
+                    }
+                }
+                // ...and the first still-held source begins (or takes
+                // over) the hold. A source not down in the previous event
+                // is a fresh touch, so its stale first sample is
+                // discarded; one that was already held has had that
+                // sample dropped during the overlap.
+                match held.first() {
+                    Some(&(cid, button)) => {
+                        let last = self
+                            .last_click
+                            .filter(|(b, _)| *b == button)
+                            .map(|(_, t)| t);
+                        begin_hold(
+                            cid,
+                            button,
+                            held.len() > 1,
+                            !self.gestures_down.contains(&cid),
+                            last,
+                        )
+                    }
+                    None => HoldState::Idle,
+                }
+            }
+        };
+        // Gesture semantics stay separate from the physical lifecycle:
+        // click/swipe remains one completed action, while every armed
+        // source also contributes one rising and one falling edge to the
+        // shared button runtime.
+        self.emit_button_edges(
+            &held,
+            gesture_button_cids,
+            dpi_cids,
+            cids,
+            button_cids,
+            sink,
+        );
+    }
+
+    fn emit_button_edges(
+        &mut self,
+        held: &[(u16, ButtonId)],
+        gesture_button_cids: &[(u16, ButtonId)],
+        dpi_cids: &[u16],
+        cids: [u16; 4],
+        button_cids: &[(u16, ButtonId)],
+        sink: &mpsc::UnboundedSender<CapturedInput>,
+    ) {
+        for &cid in &self.gestures_down {
+            if !held.iter().any(|(held_cid, _)| *held_cid == cid)
+                && let Some(button) = captured_gesture_button(cid, gesture_button_cids)
+            {
+                let _ = sink.send(CapturedInput::ButtonUp(button));
+            }
+        }
+        for &(cid, button) in held {
+            if !self.gestures_down.contains(&cid) {
+                let _ = sink.send(CapturedInput::ButtonDown(button));
+            }
+        }
+        self.gestures_down = held.iter().map(|&(cid, _)| cid).collect();
+
+        let dpi_down = dpi_cids.iter().any(|cid| cids.contains(cid));
+        if dpi_down && !self.dpi_down {
+            let _ = sink.send(CapturedInput::ButtonDown(ButtonId::DpiToggle));
+        } else if !dpi_down && self.dpi_down {
+            let _ = sink.send(CapturedInput::ButtonUp(ButtonId::DpiToggle));
+        }
+        self.dpi_down = dpi_down;
+
+        for &(cid, button) in button_cids {
+            let down = cids.contains(&cid);
+            let was_down = self.buttons_down.contains(&cid);
+            if down && !was_down {
+                let _ = sink.send(CapturedInput::ButtonDown(button));
+                self.buttons_down.push(cid);
+            } else if !down && was_down {
+                let _ = sink.send(CapturedInput::ButtonUp(button));
+                self.buttons_down.retain(|&c| c != cid);
             }
         }
     }
@@ -257,6 +329,7 @@ impl CaptureAccum {
         // arrives outside a hold.
         if let Some(direction) = swipe.accumulate(i32::from(dx), i32::from(dy)) {
             debug!(?direction, %button, "gesture committed");
+            self.last_click = None;
             let _ = sink.send(CapturedInput::Gesture(*button, direction));
         }
     }

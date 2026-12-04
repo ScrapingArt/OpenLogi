@@ -87,6 +87,19 @@ pub struct DispatchPlan {
     pub(crate) pointer: Option<PointerSelection>,
     /// Bindings used while G-Shift is held.
     pub shift_bindings: BTreeMap<ButtonId, Binding>,
+    /// Per-button double-click debounce window.
+    pub button_debounce: BTreeMap<ButtonId, std::time::Duration>,
+}
+
+impl DispatchPlan {
+    /// Resolved double-click debounce duration for `button`.
+    #[must_use]
+    pub fn debounce_for(&self, button: ButtonId) -> std::time::Duration {
+        self.button_debounce
+            .get(&button)
+            .copied()
+            .unwrap_or(openlogi_core::binding::DEFAULT_DOUBLE_CLICK_TIMEOUT)
+    }
 }
 
 /// One device's independently versioned hardware target and dispatch plan.
@@ -385,21 +398,9 @@ pub fn plan_for_device(
         .filter(|(_, button)| !oshook.contains_key(button))
         .filter(|entry| !divert_wheel_buttons.contains(entry))
         .filter(|(_, button)| {
-            bindings.get(button).is_some_and(|binding| {
-                // Both decide on release whether the click runs, which only
-                // the shared button runtime can do.
-                if matches!(binding, Binding::LongPress(_) | Binding::WheelHold(_)) {
-                    return true;
-                }
-                let action = binding.click_action();
-                // Gesture sources have no host-visible firmware action, so any
-                // single binding needs the divert. `None` leaves them native.
-                if GESTURE_SOURCE_BUTTONS.iter().any(|(_, source)| source == button) {
-                    action != Action::None
-                } else {
-                    action != default_binding(*button)
-                }
-            })
+            bindings
+                .get(button)
+                .is_some_and(|binding| button_needs_divert(*button, binding))
         })
         .collect();
     let thumbwheel_bindings_nondefault = [
@@ -414,6 +415,7 @@ pub fn plan_for_device(
             .is_some_and(|binding| binding.click_action() != default_binding(*button))
     });
     let thumbwheel_sensitivity = config.thumbwheel_sensitivity(config_key);
+    let button_debounce = resolve_button_debounce(config, config_key, &bindings);
     DeviceCapturePlan {
         target: CaptureTarget {
             physical_key,
@@ -446,8 +448,49 @@ pub fn plan_for_device(
             momentum: config.momentum_scrolling(config_key),
             pointer: None,
             shift_bindings: shift_bindings_for(config, config_key),
+            button_debounce,
         },
     }
+}
+
+fn button_needs_divert(button: ButtonId, binding: &Binding) -> bool {
+    // Decides on release whether the click runs, which only the shared button
+    // runtime can do.
+    if matches!(
+        binding,
+        Binding::LongPress(_) | Binding::WheelHold(_) | Binding::MultiClick(_)
+    ) {
+        return true;
+    }
+    let action = binding.click_action();
+    // Gesture sources have no host-visible firmware action, so any single
+    // binding needs the divert. `None` leaves them native.
+    if GESTURE_SOURCE_BUTTONS
+        .iter()
+        .any(|(_, source)| *source == button)
+    {
+        action != Action::None
+    } else {
+        action != default_binding(button)
+    }
+}
+
+fn resolve_button_debounce(
+    config: &Config,
+    config_key: &str,
+    bindings: &BTreeMap<ButtonId, Binding>,
+) -> BTreeMap<ButtonId, std::time::Duration> {
+    let mut button_debounce = BTreeMap::new();
+    for button in ButtonId::ALL {
+        if let Some(ms) = config.button_debounce_ms(config_key, button) {
+            button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
+        } else if let Some(Binding::MultiClick(mc)) = bindings.get(&button)
+            && let Some(ms) = mc.debounce_ms()
+        {
+            button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
+        }
+    }
+    button_debounce
 }
 
 #[cfg(test)]

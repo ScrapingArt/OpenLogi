@@ -903,3 +903,43 @@ fn raw_wheel_that_cannot_be_attributed_or_scaled_is_dropped() {
     );
     assert_eq!(held_wheel(&mut rx), []);
 }
+
+#[test]
+fn gesture_double_click_and_hold_emit_expected_directions() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut acc = CaptureAccum::default();
+
+    // 1. First rapid click -> Click
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Click
+        ))
+    );
+
+    // 2. Rapid second release -> DoubleClick
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::DoubleClick
+        ))
+    );
+
+    // 3. Long hold without swipe -> Hold
+    handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+    acc.backdate_for_hold_test();
+    handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+    assert_eq!(
+        next_gesture(&mut rx),
+        Ok(CapturedInput::Gesture(
+            ButtonId::GestureButton,
+            GestureDirection::Hold
+        ))
+    );
+}

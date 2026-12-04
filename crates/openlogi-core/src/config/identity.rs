@@ -381,6 +381,7 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     fold_if_empty!(dpi_presets);
     fold_if_empty!(host_switch_targets);
     fold_if_empty!(gshift_bindings);
+    fold_if_empty!(button_debounce);
 
     // `ActionRingConfig` has its own notion of "unset". Two configured rings
     // cannot be merged — the slots are positional — so the canonical one wins

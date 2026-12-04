@@ -1074,6 +1074,18 @@ impl Orchestrator {
         let shift_bindings = key.map_or_else(Default::default, |key| {
             shift_bindings_for(&self.config, key)
         });
+        let mut button_debounce = BTreeMap::new();
+        if let Some(key) = key {
+            for button in ButtonId::ALL {
+                if let Some(ms) = self.config.button_debounce_ms(key, button) {
+                    button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
+                } else if let Some(Binding::MultiClick(mc)) = bindings.get(&button)
+                    && let Some(ms) = mc.debounce_ms()
+                {
+                    button_debounce.insert(button, std::time::Duration::from_millis(u64::from(ms)));
+                }
+            }
+        }
         HookMaps {
             bindings,
             gestures,
@@ -1083,6 +1095,7 @@ impl Orchestrator {
             // names a link its capture session is not on.
             selected_route: selected.and_then(|device| device.route.clone()),
             shift_bindings,
+            button_debounce,
             ..HookMaps::default()
         }
     }

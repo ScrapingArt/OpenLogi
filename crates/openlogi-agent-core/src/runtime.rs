@@ -821,6 +821,7 @@ impl ButtonEventHandler {
 pub struct ActionDispatcher {
     executor: ActionExecutor,
     buttons: ButtonInputHandle,
+    tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 /// Unique owner of the button worker plus its cloneable action dispatcher.
@@ -849,10 +850,12 @@ impl ActionRuntime {
         let mut button_handler = ButtonEventHandler::new(executor.clone());
         let buttons = ButtonRuntimeOwner::spawn(move |event| button_handler.handle(event))?;
         let input = buttons.input();
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
         Ok(Self {
             dispatcher: ActionDispatcher {
                 executor,
                 buttons: input,
+                tokio_handle,
             },
             buttons,
         })
@@ -893,6 +896,24 @@ impl ActionDispatcher {
             device_key,
             ActionDispatchTarget::for_pointer(pointer, openlogi_hook::frontmost_safari_pid),
         );
+    }
+
+    pub(crate) fn spawn_delayed_pointer_action(
+        &self,
+        action: Action,
+        device_key: Option<String>,
+        pointer: Option<PointerPress>,
+        delay: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let handle = self
+            .tokio_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())?;
+        let dispatcher = self.clone();
+        Some(handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            dispatcher.dispatch_pointer_action(&action, device_key.as_deref(), pointer);
+        }))
     }
 
     /// Queue one OS-hook down edge from `device` without blocking the

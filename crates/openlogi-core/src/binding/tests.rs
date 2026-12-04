@@ -287,13 +287,99 @@ fn binding_wheel_hold_requires_exact_click_and_wheel_fields() {
     let missing_wheel = "[bindings.Back]\nclick = \"Copy\"";
     toml::from_str::<BindingWrapper>(missing_wheel).expect_err("a wheel hold needs its wheel");
 
-    let unknown_wheel = "[bindings.Back]\nclick = \"Copy\"\nwheel = \"Zoom\"";
+    let unknown_wheel = "[bindings.Back]\nclick = \"Copy\"\nwheel = \"Bogus\"";
     toml::from_str::<BindingWrapper>(unknown_wheel)
         .expect_err("a wheel hold rejects a wheel behavior it does not know");
 
     let unknown =
         "[bindings.Back]\nclick = \"Copy\"\nwheel = \"HorizontalScroll\"\nlong = \"Paste\"";
     toml::from_str::<BindingWrapper>(unknown).expect_err("a wheel hold rejects unknown fields");
+
+    let zoom = "[bindings.Back]\nclick = \"Copy\"\nwheel = \"Zoom\"";
+    let parsed = toml::from_str::<BindingWrapper>(zoom).expect("Zoom is valid");
+    assert_eq!(
+        parsed.bindings[&ButtonId::Back],
+        Binding::WheelHold(WheelHoldBinding::zoom(Action::Copy))
+    );
+}
+
+#[test]
+fn binding_multi_click_roundtrips_without_overlapping_other_table_shapes() {
+    let double_only = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let back_double = binding_roundtrip(BTreeMap::from([(ButtonId::Back, double_only.clone())]));
+    assert_eq!(back_double[&ButtonId::Back], double_only);
+
+    let with_hold = Binding::MultiClick(MultiClickBinding::with_hold(
+        Action::MouseBack,
+        Action::SmartZoom,
+        Action::MissionControl,
+    ));
+    let back_hold = binding_roundtrip(BTreeMap::from([(ButtonId::Back, with_hold.clone())]));
+    assert_eq!(back_hold[&ButtonId::Back], with_hold);
+
+    let full_with_debounce = Binding::MultiClick(
+        MultiClickBinding::with_triple_and_hold(
+            Action::Copy,
+            Action::Paste,
+            Some(Action::Cut),
+            Some(Action::Undo),
+        )
+        .with_debounce(Some(250)),
+    );
+    let back_full = binding_roundtrip(BTreeMap::from([(
+        ButtonId::Forward,
+        full_with_debounce.clone(),
+    )]));
+    assert_eq!(back_full[&ButtonId::Forward], full_with_debounce);
+
+    let toml = toml::to_string_pretty(&BindingWrapper {
+        bindings: back_full,
+    })
+    .expect("serialize");
+    assert!(toml.contains("click = \"Copy\""));
+    assert!(toml.contains("double = \"Paste\""));
+    assert!(toml.contains("triple = \"Cut\""));
+    assert!(toml.contains("hold = \"Undo\""));
+    assert!(toml.contains("debounce_ms = 250"));
+    assert!(!toml.contains("MultiClick"));
+}
+
+#[test]
+fn binding_multi_click_requires_double_and_supports_aliases() {
+    let missing_double = "[bindings.Back]\nclick = \"Copy\"";
+    toml::from_str::<BindingWrapper>(missing_double).expect_err("multi-click needs double");
+
+    let with_aliases = "[bindings.Back]\nsingle = \"Copy\"\ndouble = \"Paste\"\nlong = \"Undo\"";
+    let parsed = toml::from_str::<BindingWrapper>(with_aliases).expect("aliases work");
+    assert_eq!(
+        parsed.bindings[&ButtonId::Back],
+        Binding::MultiClick(MultiClickBinding::with_hold(
+            Action::Copy,
+            Action::Paste,
+            Action::Undo,
+        ))
+    );
+
+    let unknown = "[bindings.Back]\nclick = \"Copy\"\ndouble = \"Paste\"\nbogus = 1";
+    toml::from_str::<BindingWrapper>(unknown).expect_err("multi-click rejects unknown fields");
+}
+
+#[test]
+fn gesture_direction_click_double_click_hold_roundtrip() {
+    assert!(GestureDirection::ALL.contains(&GestureDirection::Click));
+    assert!(GestureDirection::ALL.contains(&GestureDirection::DoubleClick));
+    assert!(GestureDirection::ALL.contains(&GestureDirection::Hold));
+
+    let map = BTreeMap::from([
+        (GestureDirection::Click, Action::ShowActionsRing),
+        (GestureDirection::DoubleClick, Action::SmartZoom),
+        (GestureDirection::Hold, Action::MissionControl),
+    ]);
+    let back = binding_roundtrip(BTreeMap::from([(
+        ButtonId::GestureButton,
+        Binding::Gesture(map.clone()),
+    )]));
+    assert_eq!(back[&ButtonId::GestureButton], Binding::Gesture(map));
 }
 
 #[test]

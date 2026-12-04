@@ -222,10 +222,11 @@ impl ButtonId {
     }
 
     /// Whether holding this button may turn the main wheel into a virtual
-    /// thumb wheel ([`Binding::WheelHold`](super::Binding::WheelHold)). Back
-    /// and Forward are the only eligible controls: they are where devices
-    /// report raw-wheel support (`0x1b04` `RAW_WHEEL`), and where Logi
-    /// Options+ offers its virtual thumb wheel.
+    /// thumb wheel or pinch-to-zoom
+    /// ([`Binding::WheelHold`](super::Binding::WheelHold)). Back and Forward
+    /// are the eligible controls: they are where devices report raw-wheel
+    /// support (`0x1b04` `RAW_WHEEL`), and where Logi Options+ offers its
+    /// virtual thumb wheel.
     #[must_use]
     pub fn supports_wheel_hold(self) -> bool {
         matches!(self, ButtonId::Back | ButtonId::Forward)

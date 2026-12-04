@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU8;
 use std::time::Instant;
 
-use openlogi_core::binding::{Action, Binding, ButtonId, HeldWheel, default_binding};
+use openlogi_core::binding::{
+    Action, Binding, ButtonId, GestureDirection, HeldWheel, default_binding,
+};
 use openlogi_core::config::ThumbwheelSensitivity;
 use openlogi_core::scroll::ScrollDelta;
 use openlogi_hid::CapturedInput;
@@ -96,6 +98,11 @@ impl SessionWheels {
     }
 }
 
+struct PendingDebounce {
+    task: tokio::task::JoinHandle<()>,
+    second_down: bool,
+}
+
 /// Input routing plus the per-session state retained between
 /// captured events. Capture-session lifecycle remains owned by the parent.
 pub(super) struct InputDispatcher {
@@ -104,6 +111,7 @@ pub(super) struct InputDispatcher {
     wheels: SessionWheels,
     held_presses: HeldPresses,
     shift_held: HeldShift,
+    pending_clicks: HashMap<(HidppSessionId, ButtonId), PendingDebounce>,
 }
 
 impl InputDispatcher {
@@ -115,6 +123,7 @@ impl InputDispatcher {
             wheels: SessionWheels::default(),
             held_presses: HeldPresses::default(),
             shift_held: HeldShift::default(),
+            pending_clicks: HashMap::default(),
         }
     }
 
@@ -129,6 +138,14 @@ impl InputDispatcher {
         self.outputs.cancel_session(session);
         self.wheels.cancel_session(session);
         self.held_presses.cancel_session(session);
+        self.pending_clicks.retain(|(candidate, _), debounce| {
+            if candidate == session {
+                debounce.task.abort();
+                false
+            } else {
+                true
+            }
+        });
         self.shift_held.0.remove(session);
         self.publish_shift(session);
     }
@@ -206,29 +223,21 @@ impl InputDispatcher {
         let key = session.device_key();
         match input {
             CapturedInput::Gesture(button, direction) => {
-                let Some(press) = self.held_presses.get(session, button) else {
-                    debug!(key, %button, ?direction, "gesture from a canceled button lifecycle — ignored");
-                    return;
-                };
-                if let Some(action) = plan
-                    .gesture_bindings
-                    .get(&button)
-                    .or_else(|| plan.side_gesture_bindings.get(&button))
-                    .and_then(|map| map.get(&direction))
-                {
-                    debug!(key, %button, ?direction, action = %action.label(), "gesture → action");
-                    if !self
-                        .outputs
-                        .actions
-                        .try_dispatch_while_pressed(press, action)
-                    {
-                        debug!(key, %button, ?direction, "gesture press no longer active — ignored");
-                    }
-                } else {
-                    debug!(key, %button, ?direction, "gesture with no binding — ignored");
-                }
+                self.dispatch_gesture(session, plan, button, direction);
             }
             CapturedInput::ButtonDown(button) => {
+                let key_id = (session.clone(), button);
+                if self
+                    .pending_clicks
+                    .get(&key_id)
+                    .is_some_and(|pending| pending.task.is_finished())
+                {
+                    self.pending_clicks.remove(&key_id);
+                }
+                if let Some(pending) = self.pending_clicks.get_mut(&key_id) {
+                    pending.task.abort();
+                    pending.second_down = true;
+                }
                 if button == ButtonId::MiddleClick {
                     self.outputs.scroll.on_middle_button();
                 }
@@ -294,6 +303,68 @@ impl InputDispatcher {
         }
     }
 
+    fn dispatch_gesture(
+        &mut self,
+        session: &HidppSessionId,
+        plan: &DispatchPlan,
+        button: ButtonId,
+        mut direction: GestureDirection,
+    ) {
+        let key = session.device_key();
+        let Some(press) = self.held_presses.get(session, button) else {
+            debug!(key, %button, ?direction, "gesture from a canceled button lifecycle — ignored");
+            return;
+        };
+        let pending = self.pending_clicks.remove(&(session.clone(), button));
+        if let Some(p) = &pending {
+            p.task.abort();
+        }
+        // A finished task already fired its single click (`second_down` stays
+        // false because ButtonDown pruned it); only an active pending click
+        // aborted on the 2nd press promotes to DoubleClick.
+        if direction == GestureDirection::Click && pending.is_some_and(|p| p.second_down) {
+            direction = GestureDirection::DoubleClick;
+        }
+        let Some(action) = resolve_gesture_action(plan, button, direction) else {
+            debug!(key, %button, ?direction, "gesture with no binding — ignored");
+            return;
+        };
+
+        // Only an explicit non-None double-click binding defers the single
+        // click; `resolve_gesture_action` falls back to Click for an unbound
+        // DoubleClick, which must not delay single clicks or merge two quick
+        // ones.
+        let has_double_click = binds_explicitly(plan, button, GestureDirection::DoubleClick);
+        if direction == GestureDirection::Click
+            && has_double_click
+            && let Some(task) = self.outputs.actions.spawn_delayed_pointer_action(
+                action.clone(),
+                Some(key.to_owned()),
+                plan.pointer.as_ref().map(|pointer| pointer.press(button)),
+                plan.debounce_for(button),
+            )
+        {
+            debug!(key, %button, "deferring gesture click for double-click debounce");
+            self.pending_clicks.insert(
+                (session.clone(), button),
+                PendingDebounce {
+                    task,
+                    second_down: false,
+                },
+            );
+            return;
+        }
+
+        debug!(key, %button, ?direction, action = %action.label(), "gesture → action");
+        if !self
+            .outputs
+            .actions
+            .try_dispatch_while_pressed(press, action)
+        {
+            debug!(key, %button, ?direction, "gesture press no longer active — ignored");
+        }
+    }
+
     /// A firmware-reported tap with no hold, such as the thumb-wheel touch
     /// sensor: fire `button`'s binding once.
     fn dispatch_button_pulse(
@@ -346,6 +417,10 @@ impl InputDispatcher {
                 session,
                 held_wheel_scroll(delta, per_notch, plan.invert_wheel),
             ),
+            HeldWheel::Zoom => {
+                let zoom_delta = f64::from(delta) / f64::from(per_notch.get()) * 0.05;
+                openlogi_inject::post_magnification(zoom_delta);
+            }
         }
     }
 
@@ -448,6 +523,38 @@ fn shift_binding(plan: &DispatchPlan, button: ButtonId, shifted: bool) -> Option
 
 fn press_binding(plan: &DispatchPlan, button: ButtonId, shifted: bool) -> Option<&Binding> {
     shift_binding(plan, button, shifted).or_else(|| plan.bindings.get(&button))
+}
+
+fn binds_explicitly(plan: &DispatchPlan, button: ButtonId, direction: GestureDirection) -> bool {
+    plan.gesture_bindings
+        .get(&button)
+        .or_else(|| plan.side_gesture_bindings.get(&button))
+        .and_then(|map| map.get(&direction))
+        .is_some_and(|action| *action != Action::None)
+}
+
+fn resolve_gesture_action(
+    plan: &DispatchPlan,
+    button: ButtonId,
+    direction: GestureDirection,
+) -> Option<&Action> {
+    plan.gesture_bindings
+        .get(&button)
+        .or_else(|| plan.side_gesture_bindings.get(&button))
+        .and_then(|map| {
+            map.get(&direction)
+                .filter(|action| **action != Action::None)
+                .or_else(|| {
+                    if matches!(
+                        direction,
+                        GestureDirection::DoubleClick | GestureDirection::Hold
+                    ) {
+                        map.get(&GestureDirection::Click)
+                    } else {
+                        None
+                    }
+                })
+        })
 }
 
 #[cfg(test)]

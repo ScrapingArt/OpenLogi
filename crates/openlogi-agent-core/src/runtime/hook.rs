@@ -14,9 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openlogi_core::binding::{
-    Action, Binding, ButtonId, GestureDirection, SwipeAccumulator, default_binding,
+    Action, Binding, ButtonId, DEFAULT_DOUBLE_CLICK_TIMEOUT, GestureDirection, HeldWheel,
+    SwipeAccumulator, default_binding,
 };
 use openlogi_core::config::KeyTrigger;
+use openlogi_core::scroll::ScrollDelta;
 use openlogi_hid::DeviceRoute;
 use openlogi_hook::{
     EventDevice, EventDisposition, Hook, HookEvent, KeyEvent, MouseEvent, source_is_remappable,
@@ -63,9 +65,19 @@ pub struct HookMaps {
     /// Devices with a G-Shift button held, set by HID++ capture. Survives map
     /// rebuilds like `diverted_buttons`.
     pub(crate) shift_held: BTreeSet<String>,
+    /// Per-button double-click debounce window.
+    pub button_debounce: BTreeMap<ButtonId, Duration>,
 }
 
 impl HookMaps {
+    /// Resolved double-click debounce duration for `button`.
+    #[must_use]
+    pub fn debounce_for(&self, button: ButtonId) -> Duration {
+        self.button_debounce
+            .get(&button)
+            .copied()
+            .unwrap_or(DEFAULT_DOUBLE_CLICK_TIMEOUT)
+    }
     /// The held G-Shift layer's binding for `id`, which replaces the
     /// selected device's own binding and gestures for the press.
     fn shift_binding(&self, id: ButtonId) -> Option<&Binding> {
@@ -168,11 +180,19 @@ struct GestureHold {
     live_drag: LiveSpaceDrag,
 }
 
+struct EndedHold {
+    press: PressToken,
+    direction: Option<GestureDirection>,
+    live_drag: Option<(f64, LiveDragPhase)>,
+    last_click: Option<Instant>,
+}
+
 impl GestureHold {
     /// Hold the press the accepted lifecycle `Down` returned.
-    fn new(press: PressToken, now: Instant) -> Self {
+    fn new(press: PressToken, now: Instant, last_click: Option<Instant>) -> Self {
         let mut swipe = SwipeAccumulator::default();
         swipe.begin();
+        swipe.set_last_click(last_click);
         Self {
             started_at: now,
             press,
@@ -181,14 +201,31 @@ impl GestureHold {
         }
     }
 
-    /// End the hold, returning its exact token, whether it was a click, and any
-    /// final live-drag frame to post. A hold that committed a swipe or live drag
-    /// returns `false` for `was_click`.
-    fn end(mut self) -> (PressToken, bool, Option<(f64, LiveDragPhase)>) {
+    /// End the hold, returning its exact token, resolved click/hold/double-click
+    /// direction, any final live-drag frame, and the updated last-click
+    /// timestamp. A hold that committed a swipe or live drag returns `None` for
+    /// the direction.
+    fn end_with_timeout(mut self, timeout: Duration) -> EndedHold {
         let live_drag = self.live_drag.finish();
-        let was_swipe = self.swipe.end();
-        let was_click = was_swipe && live_drag.is_none();
-        (self.press, was_click, live_drag)
+        let direction = if live_drag.is_some() {
+            let _ = self.swipe.end();
+            None
+        } else {
+            self.swipe.end_direction_with_timeout(timeout)
+        };
+        let last_click = self.swipe.last_click();
+        EndedHold {
+            press: self.press,
+            direction,
+            live_drag,
+            last_click,
+        }
+    }
+
+    #[cfg(test)]
+    fn end(self) -> (PressToken, bool, Option<(f64, LiveDragPhase)>) {
+        let ended = self.end_with_timeout(DEFAULT_DOUBLE_CLICK_TIMEOUT);
+        (ended.press, ended.direction.is_some(), ended.live_drag)
     }
 }
 
@@ -289,9 +326,55 @@ type PressKey = (ButtonId, Option<EventDevice>);
 #[derive(Default)]
 struct ButtonPresses {
     phases: HashMap<PressKey, PressPhase>,
+    /// Last plain gesture click timestamp per `(button, device)` for
+    /// double-click detection across consecutive holds.
+    last_gesture_click: HashMap<PressKey, Instant>,
 }
 
 impl ButtonPresses {
+    #[cfg(test)]
+    fn clear_for_test(&mut self) {
+        self.phases.clear();
+        self.last_gesture_click.clear();
+    }
+
+    fn last_click(&self, id: ButtonId, source: Option<&EventDevice>) -> Option<Instant> {
+        self.last_gesture_click.get(&(id, source.cloned())).copied()
+    }
+
+    fn set_last_click(
+        &mut self,
+        id: ButtonId,
+        source: Option<&EventDevice>,
+        when: Option<Instant>,
+    ) {
+        let key = (id, source.cloned());
+        match when {
+            Some(ts) => {
+                self.last_gesture_click.insert(key, ts);
+            }
+            None => {
+                self.last_gesture_click.remove(&key);
+            }
+        }
+    }
+
+    fn held_wheel_button(&self, maps: &HookMaps) -> Option<(PressToken, HeldWheel)> {
+        self.phases.iter().find_map(|((button, _), phase)| {
+            let press = match phase {
+                PressPhase::Suppressed { press } => press,
+                PressPhase::HeldAsGesture { hold } => &hold.press,
+                PressPhase::Diverted(_) | PressPhase::Passthrough => return None,
+            };
+            let binding = maps
+                .shift_binding(*button)
+                .or_else(|| maps.bindings.get(button))?;
+            let Binding::WheelHold(wh) = binding else {
+                return None;
+            };
+            Some((press.clone(), wh.wheel()))
+        })
+    }
     /// Record an unattributed press of `id`. Tests drive the machine without a
     /// device; the hook itself calls [`Self::press_at`].
     #[cfg(test)]
@@ -321,12 +404,15 @@ impl ButtonPresses {
     /// Drop `source`'s press of `id`. Used when that device's release can no
     /// longer be recognized. A suppressed press carries its token in the phase.
     fn take_source(&mut self, id: ButtonId, source: &EventDevice) -> Option<PressPhase> {
-        self.phases.remove(&(id, Some(source.clone())))
+        let key = (id, Some(source.clone()));
+        self.last_gesture_click.remove(&key);
+        self.phases.remove(&key)
     }
 
     /// The OS interrupted capture: a hold ends without firing anything,
     /// returning any live-drag cancellation frames to post.
     fn interrupt(&mut self) -> Vec<(f64, LiveDragPhase)> {
+        self.last_gesture_click.clear();
         let ended: Vec<PressKey> = self
             .phases
             .iter()
@@ -394,7 +480,9 @@ impl ButtonPresses {
         if now.saturating_duration_since(started_at) < HOLD_STALE_AFTER {
             return HoldAdmission::Refuse;
         }
-        let live_drag_end = match self.phases.remove(&(button, held)) {
+        let key = (button, held);
+        self.last_gesture_click.remove(&key);
+        let live_drag_end = match self.phases.remove(&key) {
             Some(PressPhase::HeldAsGesture { mut hold }) => hold.live_drag.cancel(),
             _ => None,
         };
@@ -451,17 +539,22 @@ impl ButtonPresses {
     /// its exact press token and held button. Returns `None` while still too
     /// short, already fired, or not holding.
     fn accumulate(&mut self, dx: i32, dy: i32) -> Option<(PressToken, ButtonId, GestureDirection)> {
-        let (button, hold) =
+        let ((button, device), hold) =
             self.phases
                 .iter_mut()
-                .find_map(|(&(button, _), phase)| match phase {
-                    PressPhase::HeldAsGesture { hold } => Some((button, hold)),
+                .find_map(|((button, device), phase)| match phase {
+                    PressPhase::HeldAsGesture { hold } => Some(((*button, device.clone()), hold)),
                     _ => None,
                 })?;
-        hold.swipe
-            .accumulate(dx, dy)
-            .map(|dir| (hold.press.clone(), button, dir))
+        let dir = hold.swipe.accumulate(dx, dy)?;
+        self.last_gesture_click.remove(&(button, device));
+        Some((hold.press.clone(), button, dir))
     }
+}
+
+struct PendingHookGesture {
+    task: tokio::task::JoinHandle<()>,
+    second_down: bool,
 }
 
 thread_local! {
@@ -476,6 +569,9 @@ thread_local! {
     /// matching key-up ends the lifecycle. A button's repeated press is the
     /// opposite, a lost release, which is why keys stay out of `PRESSES`.
     static HELD_KEYS: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
+    /// In-progress delayed single-click debounce tasks for OS-hook gesture buttons.
+    static PENDING_HOOK_GESTURES: RefCell<HashMap<PressKey, PendingHookGesture>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Whether a button event's physical source may be remapped/suppressed.
@@ -560,6 +656,14 @@ fn post_live_space_drag_hook(progress: f64, phase: LiveDragPhase) {
     let _ = (progress, phase);
 }
 
+/// Emit a trackpad magnification delta on macOS; no-op elsewhere.
+fn post_magnification_hook(delta: f64) {
+    #[cfg(target_os = "macos")]
+    openlogi_inject::post_magnification(delta);
+    #[cfg(not(target_os = "macos"))]
+    let _ = delta;
+}
+
 /// Whether `button`'s gesture map binds Left/Right to desktop Space switching.
 fn is_space_gesture_binding(
     gestures: &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
@@ -621,6 +725,11 @@ fn handle_button_with(
     // would end that press never arrives as that device's, so cancel only that
     // device's hold or binding.
     for source in invalidated_sources {
+        PENDING_HOOK_GESTURES.with_borrow_mut(|pending| {
+            if let Some(entry) = pending.remove(&(id, Some(source.clone()))) {
+                entry.task.abort();
+            }
+        });
         let phase = PRESSES.with_borrow_mut(|presses| presses.take_source(id, source));
         match phase {
             Some(PressPhase::HeldAsGesture { mut hold }) => {
@@ -642,6 +751,21 @@ fn handle_button_with(
         // Drop the PRESSES borrow before any queueing (re-entrancy freeze hazard).
         let released = PRESSES.with_borrow_mut(|presses| presses.release_at(id, device));
         return end_press(id, device, released, hooks, dispatcher, &mut emit_live_drag);
+    }
+    let key = (id, device.cloned());
+    let mut pruned_stale = false;
+    PENDING_HOOK_GESTURES.with_borrow_mut(|pending| {
+        if pending.get(&key).is_some_and(|p| p.task.is_finished()) {
+            pending.remove(&key);
+            pruned_stale = true;
+        }
+        if let Some(p) = pending.get_mut(&key) {
+            p.task.abort();
+            p.second_down = true;
+        }
+    });
+    if pruned_stale {
+        PRESSES.with_borrow_mut(|presses| presses.set_last_click(id, device, None));
     }
     // `try_read` only: a blocking read on the tap thread freezes every pointer
     // event while a config rebuild holds the write lock. Fail open if unavailable.
@@ -717,10 +841,11 @@ fn start_press(
                     }
                     dispatcher.cancel_stale_hook_press(&stale);
                 }
+                let last_click = PRESSES.with_borrow(|presses| presses.last_click(id, device));
                 return dispatcher
                     .try_hook_button_down(device, id, None, target)
                     .map_or(PressPhase::Passthrough, |press| PressPhase::HeldAsGesture {
-                        hold: GestureHold::new(press, now),
+                        hold: GestureHold::new(press, now, last_click),
                     });
             }
         }
@@ -753,18 +878,63 @@ fn end_press(
     let disposition = phase.disposition();
     match phase {
         PressPhase::HeldAsGesture { hold } => {
-            let (press, was_click, live_drag) = hold.end();
+            let pending =
+                PENDING_HOOK_GESTURES.with_borrow_mut(|p| p.remove(&(id, device.cloned())));
+            if let Some(p) = &pending {
+                p.task.abort();
+            }
+            let (debounce, pointer) = hooks
+                .try_read()
+                .map_or((DEFAULT_DOUBLE_CLICK_TIMEOUT, None), |maps| {
+                    (maps.debounce_for(id), maps.pointer_press(id))
+                });
+            let EndedHold {
+                press,
+                direction: mut dir,
+                live_drag,
+                last_click,
+            } = hold.end_with_timeout(debounce);
+            if dir == Some(GestureDirection::Click) && pending.is_some_and(|p| p.second_down) {
+                dir = Some(GestureDirection::DoubleClick);
+            }
+            let stored_click = if dir == Some(GestureDirection::Click) {
+                last_click
+            } else {
+                None
+            };
+            PRESSES.with_borrow_mut(|presses| presses.set_last_click(id, device, stored_click));
             if let Some((progress, phase)) = live_drag {
                 emit_live_drag(progress, phase);
             }
-            if was_click {
-                let action = hooks
-                    .try_read()
-                    .ok()
-                    .map(|m| resolve_gesture_click(&m.gestures, id));
-                if let Some(action) = action {
-                    dispatcher.try_dispatch_while_pressed(&press, &action);
+            if let Some(dir) = dir
+                && let Ok(maps) = hooks.try_read()
+            {
+                let action = resolve_gesture_direction(&maps.gestures, id, dir);
+                let has_double_click =
+                    binds_explicitly(&maps.gestures, id, GestureDirection::DoubleClick);
+                drop(maps);
+                if dir == GestureDirection::Click
+                    && has_double_click
+                    && let Some(task) = dispatcher.spawn_delayed_pointer_action(
+                        action.clone(),
+                        None,
+                        pointer,
+                        debounce,
+                    )
+                {
+                    PENDING_HOOK_GESTURES.with_borrow_mut(|p| {
+                        p.insert(
+                            (id, device.cloned()),
+                            PendingHookGesture {
+                                task,
+                                second_down: false,
+                            },
+                        );
+                    });
+                    dispatcher.try_hook_button_up(device, id);
+                    return disposition;
                 }
+                dispatcher.try_dispatch_while_pressed(&press, &action);
             }
             dispatcher.try_hook_button_up(device, id);
         }
@@ -781,7 +951,10 @@ fn end_press(
 /// was not armed over HID++ (no raw-wheel diversion), so it degrades to its
 /// click, which stays native when that is the button's own action.
 fn binding_is_native_click(id: ButtonId, binding: &Binding) -> bool {
-    !matches!(binding, Binding::LongPress(_)) && is_native_click(id, &binding.click_action())
+    !matches!(
+        binding,
+        Binding::LongPress(_) | Binding::MultiClick(_) | Binding::WheelHold(_)
+    ) && is_native_click(id, &binding.click_action())
 }
 
 /// Suppress only input accepted by an off-thread runtime. Rejected input must
@@ -842,6 +1015,16 @@ fn handle_moved_with(
 
     let commit = PRESSES.with_borrow_mut(|presses| presses.accumulate(delta_x, delta_y));
     if let Some((press, button, dir)) = commit {
+        PENDING_HOOK_GESTURES.with_borrow_mut(|pending| {
+            pending.retain(|(b, _), entry| {
+                if *b == button {
+                    entry.task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        });
         let action = hooks.try_read().ok().map(|m| {
             m.gestures
                 .get(&button)
@@ -864,9 +1047,49 @@ fn handle_capture_interrupted_with(
     for (progress, phase) in live_drags {
         emit_live_drag(progress, phase);
     }
+    PENDING_HOOK_GESTURES.with_borrow_mut(|p| {
+        for (_, entry) in p.drain() {
+            entry.task.abort();
+        }
+    });
     HELD_KEYS.with_borrow_mut(HashSet::clear);
     dispatcher.cancel_hook_thread_buttons();
     EventDisposition::PassThrough
+}
+
+fn handle_scroll_with(
+    delta: ScrollDelta,
+    from_trackpad: bool,
+    device: Option<&EventDevice>,
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+    scroll: &ScrollInputHandle,
+    mut emit_magnification: impl FnMut(f64),
+) -> EventDisposition {
+    if !scroll_source_may_intercept(from_trackpad, device) {
+        return EventDisposition::PassThrough;
+    }
+    let held_wheel = hooks
+        .try_read()
+        .ok()
+        .and_then(|maps| PRESSES.with_borrow(|presses| presses.held_wheel_button(&maps)));
+    if let Some((press, wheel_mode)) = held_wheel {
+        dispatcher.try_wheel_while_pressed(&press);
+        return match wheel_mode {
+            HeldWheel::Zoom => {
+                emit_magnification(delta.y() * 0.05);
+                EventDisposition::Suppress
+            }
+            HeldWheel::HorizontalScroll => {
+                let h_delta = match delta {
+                    ScrollDelta::Pixels { y, .. } => ScrollDelta::pixels(y, 0.0),
+                    ScrollDelta::WheelTicks { y, .. } => ScrollDelta::wheel_ticks(y, 0.0),
+                };
+                queued_event_disposition(scroll.try_hook_scroll(h_delta))
+            }
+        };
+    }
+    queued_event_disposition(scroll.try_hook_scroll(delta))
 }
 
 /// Remap one function-key edge without blocking the hook callback.
@@ -982,18 +1205,15 @@ pub fn start(
                     delta,
                     from_trackpad,
                     device,
-                } => {
-                    // No thumb-wheel binding is resolved here. A rebound thumb
-                    // wheel is diverted over `0x2150`, so its HID++ capture
-                    // session dispatches it and the wheel sends no native
-                    // ticks. A native horizontal tick therefore comes from
-                    // another source, such as a touchpad pan or RDP input
-                    // (#2242, #1708), which the hook cannot attribute.
-                    if scroll_source_may_intercept(from_trackpad, device.as_ref()) {
-                        return queued_event_disposition(scroll.try_hook_scroll(delta));
-                    }
-                    EventDisposition::PassThrough
-                }
+                } => handle_scroll_with(
+                    delta,
+                    from_trackpad,
+                    device.as_ref(),
+                    &hooks,
+                    &dispatcher,
+                    &scroll,
+                    post_magnification_hook,
+                ),
             }
         }
         // Function-key remapper: ordinary actions remain one-shot, while a
@@ -1035,6 +1255,30 @@ fn resolve_gesture_click(
         .get(&id)
         .and_then(|m| m.get(&GestureDirection::Click).cloned())
         .unwrap_or_else(|| default_binding(id))
+}
+
+fn binds_explicitly(
+    gestures: &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    id: ButtonId,
+    dir: GestureDirection,
+) -> bool {
+    gestures
+        .get(&id)
+        .and_then(|m| m.get(&dir))
+        .is_some_and(|action| *action != Action::None)
+}
+
+fn resolve_gesture_direction(
+    gestures: &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    id: ButtonId,
+    dir: GestureDirection,
+) -> Action {
+    if let Some(map) = gestures.get(&id)
+        && let Some(action) = map.get(&dir).cloned().filter(|a| *a != Action::None)
+    {
+        return action;
+    }
+    resolve_gesture_click(gestures, id)
 }
 
 /// Whether `action` is just `id`'s own native event — i.e. the button is mapped

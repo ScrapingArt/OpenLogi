@@ -5,7 +5,7 @@
 //! ([`Binding::WheelHold`]), never a separate flag. Switching it keeps the
 //! button's click action, so a press without scrolling does what it did.
 use super::Config;
-use crate::binding::{Binding, ButtonId, WheelHoldBinding, default_binding};
+use crate::binding::{Binding, ButtonId, HeldWheel, WheelHoldBinding, default_binding};
 
 impl Config {
     /// Whether `button` of `device_key` is stored as a wheel-hold binding.
@@ -31,19 +31,42 @@ impl Config {
     /// A no-op for a button that cannot hold the wheel
     /// ([`ButtonId::supports_wheel_hold`]) and when the mode already matches.
     pub fn set_wheel_hold(&mut self, device_key: &str, button: ButtonId, enabled: bool) {
-        if !button.supports_wheel_hold() || self.is_wheel_hold(device_key, button) == enabled {
+        self.set_wheel_hold_mode(
+            device_key,
+            button,
+            enabled.then_some(HeldWheel::HorizontalScroll),
+        );
+    }
+
+    /// Set the specific wheel-hold mode (`HorizontalScroll`, `Zoom`, or `None`)
+    /// for `button` of `device_key`, keeping the action its press runs.
+    pub fn set_wheel_hold_mode(
+        &mut self,
+        device_key: &str,
+        button: ButtonId,
+        mode: Option<HeldWheel>,
+    ) {
+        if !button.supports_wheel_hold() {
             return;
         }
-        if enabled && self.is_gesture_mode(device_key, button) {
+        let current_mode = self
+            .stored_binding(device_key, button)
+            .and_then(Binding::wheel_hold_mode);
+        if current_mode == mode {
+            return;
+        }
+        if mode.is_some() && self.is_gesture_mode(device_key, button) {
             self.set_gesture_mode(device_key, button, false);
         }
         let click = self
             .stored_binding(device_key, button)
             .map_or_else(|| default_binding(button), Binding::click_action);
-        let binding = if enabled {
-            Binding::WheelHold(WheelHoldBinding::horizontal_scroll(click))
-        } else {
-            Binding::Single(click)
+        let binding = match mode {
+            Some(HeldWheel::HorizontalScroll) => {
+                Binding::WheelHold(WheelHoldBinding::horizontal_scroll(click))
+            }
+            Some(HeldWheel::Zoom) => Binding::WheelHold(WheelHoldBinding::zoom(click)),
+            None => Binding::Single(click),
         };
         self.set_binding(device_key, button, binding);
     }

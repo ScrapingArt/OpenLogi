@@ -56,6 +56,7 @@ fn test_dispatcher() -> (
             requests: action_ring,
         },
         buttons: owner.input(),
+        tokio_handle: tokio::runtime::Handle::try_current().ok(),
     };
     (dispatcher, owner, received)
 }
@@ -63,14 +64,14 @@ fn test_dispatcher() -> (
 /// A hold of `press` begun now.
 fn held(press: PressToken) -> PressPhase {
     PressPhase::HeldAsGesture {
-        hold: GestureHold::new(press, Instant::now()),
+        hold: GestureHold::new(press, Instant::now(), None),
     }
 }
 
 /// A hold of `press` already past the swipe gate, so its next long-enough
 /// motion commits.
 fn held_for_swipe(press: PressToken) -> PressPhase {
-    let mut hold = GestureHold::new(press, Instant::now());
+    let mut hold = GestureHold::new(press, Instant::now(), None);
     hold.swipe.backdate_hold_for_test();
     PressPhase::HeldAsGesture { hold }
 }
@@ -201,7 +202,7 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
     presses.press(
         ButtonId::Back,
         PressPhase::HeldAsGesture {
-            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at),
+            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at, None),
         },
     );
     assert!(
@@ -1681,4 +1682,237 @@ fn live_drag_same_button_repress_emits_ended_at_zero() {
     assert_eq!(frames, vec![(0.0, LiveDragPhase::Ended)]);
     PRESSES.with_borrow_mut(|presses| presses.phases.clear());
     assert!(owner.shutdown());
+}
+
+#[test]
+fn multi_click_and_wheel_hold_never_pass_through_as_native_click() {
+    use openlogi_core::binding::{MultiClickBinding, WheelHoldBinding};
+
+    let multi = Binding::MultiClick(MultiClickBinding::new(
+        default_binding(ButtonId::Back),
+        Action::SmartZoom,
+    ));
+    assert!(!binding_is_native_click(ButtonId::Back, &multi));
+
+    let wheel_zoom = Binding::WheelHold(WheelHoldBinding::zoom(default_binding(ButtonId::Back)));
+    assert!(!binding_is_native_click(ButtonId::Back, &wheel_zoom));
+}
+
+fn click_back_button(mouse: &EventDevice, hooks: &SharedHookMaps, dispatcher: &ActionDispatcher) {
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(mouse),
+            &[],
+            hooks,
+            dispatcher,
+            || None,
+            |_, _| {},
+        ),
+        EventDisposition::Suppress
+    );
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            false,
+            Some(mouse),
+            &[],
+            hooks,
+            dispatcher,
+            || None,
+            |_, _| {},
+        ),
+        EventDisposition::Suppress
+    );
+}
+
+#[tokio::test]
+async fn hook_gesture_click_with_explicit_none_double_click_fires_immediately() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowActionsRing),
+                (GestureDirection::DoubleClick, Action::None),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+    PENDING_HOOK_GESTURES.with_borrow_mut(HashMap::clear);
+
+    // Two quick clicks: neither should be deferred since DoubleClick is Action::None
+    for _ in 0..2 {
+        click_back_button(&mouse, &hooks, &dispatcher);
+    }
+
+    let mut triggered_actions = Vec::new();
+    while let Ok(ev) = events.recv_timeout(Duration::from_millis(200)) {
+        if let super::super::button::ButtonRuntimeEvent::Triggered { action, .. } = ev {
+            triggered_actions.push(action);
+            if triggered_actions.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        triggered_actions,
+        vec![Action::ShowActionsRing, Action::ShowActionsRing]
+    );
+
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+    PENDING_HOOK_GESTURES.with_borrow_mut(HashMap::clear);
+    assert!(owner.shutdown());
+}
+
+#[tokio::test]
+async fn hook_gesture_double_click_debounces_custom_window_and_prunes_expired_pending_click() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, _events) = test_dispatcher();
+    let (ring_tx, mut ring_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut action_runtime = crate::runtime::ActionRuntime::new(
+        Arc::default(),
+        Arc::default(),
+        crate::hardware::DeviceAccess {
+            channel: Arc::default(),
+            registry: openlogi_hid::ChannelRegistry::default(),
+            receiver_access: crate::receiver_access::ReceiverAccess::default(),
+            device_io: openlogi_hid::device_io_channel().1,
+            transport_turns: crate::hardware::TransportTurns::default(),
+        },
+        ring_tx,
+    )
+    .unwrap();
+    let runtime_dispatcher = action_runtime.dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Click, Action::ShowActionsRing),
+                (GestureDirection::DoubleClick, Action::Copy),
+            ]),
+        )]),
+        button_debounce: BTreeMap::from([(ButtonId::Back, Duration::from_millis(120))]),
+        ..HookMaps::default()
+    }));
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+    PENDING_HOOK_GESTURES.with_borrow_mut(HashMap::clear);
+
+    // 1. First click is deferred for custom 120ms debounce, then fires ShowActionsRing
+    click_back_button(&mouse, &hooks, &runtime_dispatcher);
+    assert!(ring_rx.try_recv().is_err(), "deferred initially");
+    tokio::time::sleep(Duration::from_millis(170)).await;
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "fires after custom 120ms debounce"
+    );
+
+    // 2. 77917d4e: A press after the deferred task already fired must NOT pair as a double click
+    click_back_button(&mouse, &hooks, &runtime_dispatcher);
+    tokio::time::sleep(Duration::from_millis(170)).await;
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "stale finished pending click must not turn the next click into a double click"
+    );
+
+    // 3. Rapid double click cancels deferred single click
+    click_back_button(&mouse, &hooks, &runtime_dispatcher);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    click_back_button(&mouse, &hooks, &runtime_dispatcher);
+    tokio::time::sleep(Duration::from_millis(170)).await;
+    assert!(
+        ring_rx.try_recv().is_err(),
+        "rapid double click must cancel the deferred single click"
+    );
+
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+    PENDING_HOOK_GESTURES.with_borrow_mut(HashMap::clear);
+    action_runtime.shutdown();
+    let _ = dispatcher;
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn hook_wheel_hold_zoom_suppresses_click_and_emits_magnification() {
+    use openlogi_core::binding::WheelHoldBinding;
+    use openlogi_core::scroll::ScrollDelta;
+
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let mut scroll_runtime = crate::runtime::scroll::ScrollRuntime::spawn(Arc::new(
+        crate::runtime::scroll::ScrollPreferences::new(
+            false,
+            openlogi_core::config::VerticalScrollSensitivity::default(),
+            openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+        ),
+    ))
+    .unwrap();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        bindings: BTreeMap::from([(
+            ButtonId::Back,
+            Binding::WheelHold(WheelHoldBinding::zoom(Action::Copy)),
+        )]),
+        ..HookMaps::default()
+    }));
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            |_, _| {},
+        ),
+        EventDisposition::Suppress
+    );
+
+    let mut zoom_deltas = Vec::new();
+    let disp = handle_scroll_with(
+        ScrollDelta::wheel_ticks(0.0, 2.0),
+        false,
+        Some(&mouse),
+        &hooks,
+        &dispatcher,
+        &scroll_runtime.input(),
+        |delta| zoom_deltas.push(delta),
+    );
+    assert_eq!(disp, EventDisposition::Suppress);
+    assert_eq!(zoom_deltas, vec![0.1]);
+
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            false,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            |_, _| {},
+        ),
+        EventDisposition::Suppress
+    );
+
+    drop(dispatcher);
+    scroll_runtime.shutdown();
+    PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
+    assert!(owner.shutdown());
+    let triggered: Vec<_> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            super::super::button::ButtonRuntimeEvent::Triggered { action, .. } => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        triggered.is_empty(),
+        "wheel zoom while holding must suppress click action, got {triggered:?}"
+    );
 }

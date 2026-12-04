@@ -95,7 +95,8 @@ pub use scroll::zoom_gesture_engaged;
 pub(super) use scroll::{post_phased_scroll, post_scroll, post_smooth_scroll};
 use smart_zoom::smart_zoom;
 pub(super) use spaces::{
-    natural_scrolling, post_live_drag as post_live_space_drag, set_desktop_switch,
+    natural_scrolling, post_live_drag as post_live_space_drag, post_magnification,
+    set_desktop_switch,
 };
 use spaces::{next_desktop, previous_desktop};
 use symbolic_hotkey::{capture_region, screenshot};

@@ -500,6 +500,8 @@ fn dispatch_scroll(dx: i8, dy: i8) {
 
 pub(super) fn post_live_space_drag(_progress: f64, _phase: super::LiveDragPhase) {}
 
+pub(super) fn post_magnification(_delta: f64) {}
+
 pub(super) fn post_scroll(delta: ScrollDelta) {
     let ScrollDelta::WheelTicks { .. } = delta else {
         tracing::debug!("pixel scroll output is unsupported on Windows");

@@ -1034,3 +1034,263 @@ async fn a_pointer_only_plan_refresh_keeps_a_held_gesture() {
     scroll.shutdown();
     actions.shutdown();
 }
+
+#[tokio::test]
+async fn gesture_click_without_a_double_click_binding_fires_every_click_at_once() {
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (ring, mut ring_rx) = tokio::sync::mpsc::unbounded_channel();
+    let device_access = DeviceAccess {
+        channel: Arc::default(),
+        registry: openlogi_hid::ChannelRegistry::default(),
+        receiver_access: crate::receiver_access::ReceiverAccess::default(),
+        device_io: openlogi_hid::device_io_channel().1,
+        transport_turns: crate::hardware::TransportTurns::default(),
+    };
+    let mut actions =
+        crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, ring)
+            .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+        openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+
+    let mut configured = plan();
+    configured.dispatch.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [
+            (GestureDirection::Click, Action::ShowActionsRing),
+            (GestureDirection::DoubleClick, Action::None),
+        ]
+        .into(),
+    );
+    let session = live_session_from_plan(1, configured);
+    let id = session.id().clone();
+
+    for _ in 0..2 {
+        dispatcher.dispatch(
+            &id,
+            session.dispatch(),
+            CapturedInput::ButtonDown(ButtonId::GestureButton),
+        );
+        dispatcher.dispatch(
+            &id,
+            session.dispatch(),
+            CapturedInput::Gesture(ButtonId::GestureButton, GestureDirection::Click),
+        );
+        dispatcher.dispatch(
+            &id,
+            session.dispatch(),
+            CapturedInput::ButtonUp(ButtonId::GestureButton),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "first click fires without a debounce wait"
+    );
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "a quick second click is not merged into the first"
+    );
+
+    scroll.shutdown();
+    actions.shutdown();
+}
+
+fn dispatch_gesture_tap(
+    dispatcher: &mut InputDispatcher,
+    id: &HidppSessionId,
+    plan: &DispatchPlan,
+    button: ButtonId,
+    direction: GestureDirection,
+) {
+    dispatcher.dispatch(id, plan, CapturedInput::ButtonDown(button));
+    dispatcher.dispatch(id, plan, CapturedInput::Gesture(button, direction));
+    dispatcher.dispatch(id, plan, CapturedInput::ButtonUp(button));
+}
+
+#[tokio::test]
+async fn gesture_double_click_debounces_custom_window_and_drops_expired_pending_click() {
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (ring, mut ring_rx) = tokio::sync::mpsc::unbounded_channel();
+    let device_access = DeviceAccess {
+        channel: Arc::default(),
+        registry: openlogi_hid::ChannelRegistry::default(),
+        receiver_access: crate::receiver_access::ReceiverAccess::default(),
+        device_io: openlogi_hid::device_io_channel().1,
+        transport_turns: crate::hardware::TransportTurns::default(),
+    };
+    let mut actions =
+        crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, ring)
+            .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+        openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+
+    let mut configured = plan();
+    configured.dispatch.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [
+            (GestureDirection::Click, Action::ShowActionsRing),
+            (GestureDirection::DoubleClick, Action::Copy),
+        ]
+        .into(),
+    );
+    configured
+        .dispatch
+        .button_debounce
+        .insert(ButtonId::GestureButton, Duration::from_millis(150));
+    let session = live_session_from_plan(1, configured);
+    let id = session.id().clone();
+
+    // 1. Rapid double click cancels deferred single click
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    assert!(
+        ring_rx.try_recv().is_err(),
+        "single click must be debounced"
+    );
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::DoubleClick,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        ring_rx.try_recv().is_err(),
+        "debounced click must be cancelled on double click"
+    );
+
+    // 2. Lone single click fires after custom 150ms button_debounce (faster than 400ms default)
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    assert!(
+        ring_rx.try_recv().is_err(),
+        "single click debounced initially"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "single click fires after custom 150ms debounce"
+    );
+
+    // 3. 77917d4e: A fresh click after the previous pending click already fired stays a single click
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    dispatch_gesture_tap(
+        &mut dispatcher,
+        &id,
+        session.dispatch(),
+        ButtonId::GestureButton,
+        GestureDirection::Click,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        ring_rx.try_recv().is_ok(),
+        "a click after a fired single click must stay a single click"
+    );
+
+    scroll.shutdown();
+    actions.shutdown();
+}
+
+#[tokio::test]
+async fn held_wheel_zoom_suppresses_click_and_posts_magnification() {
+    use std::num::NonZeroU8;
+
+    use openlogi_core::binding::{HeldWheel, WheelHoldBinding};
+
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (ring, mut ring_rx) = tokio::sync::mpsc::unbounded_channel();
+    let device_access = DeviceAccess {
+        channel: Arc::default(),
+        registry: openlogi_hid::ChannelRegistry::default(),
+        receiver_access: crate::receiver_access::ReceiverAccess::default(),
+        device_io: openlogi_hid::device_io_channel().1,
+        transport_turns: crate::hardware::TransportTurns::default(),
+    };
+    let mut actions =
+        crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, ring)
+            .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+        openlogi_core::config::ScrollEngineMode::UpstreamMomentum,
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+
+    let mut configured = plan();
+    configured.dispatch.bindings.insert(
+        ButtonId::Back,
+        Binding::WheelHold(WheelHoldBinding::zoom(Action::ShowActionsRing)),
+    );
+    assert_eq!(
+        configured.dispatch.bindings[&ButtonId::Back].wheel_hold_mode(),
+        Some(HeldWheel::Zoom)
+    );
+    let session = live_session_from_plan(1, configured);
+    let id = session.id().clone();
+
+    dispatcher.dispatch(
+        &id,
+        session.dispatch(),
+        CapturedInput::ButtonDown(ButtonId::Back),
+    );
+    dispatcher.dispatch(
+        &id,
+        session.dispatch(),
+        CapturedInput::HeldWheel {
+            button: ButtonId::Back,
+            delta: 8,
+            per_notch: NonZeroU8::new(8).expect("non-zero"),
+        },
+    );
+    dispatcher.dispatch(
+        &id,
+        session.dispatch(),
+        CapturedInput::ButtonUp(ButtonId::Back),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        ring_rx.try_recv().is_err(),
+        "zoom wheel movement while holding must suppress the click action"
+    );
+
+    scroll.shutdown();
+    actions.shutdown();
+}

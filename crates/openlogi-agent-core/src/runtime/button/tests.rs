@@ -1505,3 +1505,183 @@ fn a_press_says_whether_the_os_hook_captured_it() {
     assert!(!hidpp.captured_by_os_hook());
     assert!(owner.shutdown());
 }
+
+#[test]
+fn multi_click_double_single_and_custom_debounce_timing() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let release_at = |press: &ActivePress, at: Instant| ButtonInput::Up {
+        key: press.token.key.clone(),
+        released_at: at,
+    };
+
+    // 1. Double click fires double action immediately on 2nd release
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::SmartZoom));
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p1 = hook_press_bound(1, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(&mut state, release_at(&p1, t0), &mut |e| events.push(e));
+    assert!(triggered(&events).is_empty());
+
+    let p2 = hook_press_bound(2, &binding);
+    process_input(&mut state, ButtonInput::Down(p2.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        release_at(&p2, t0 + Duration::from_millis(50)),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::SmartZoom]);
+
+    // 2. Single click fires after default DOUBLE_CLICK_TIMEOUT
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p1 = hook_press_bound(1, &binding);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(&mut state, release_at(&p1, t0), &mut |e| events.push(e));
+    let before_timeout = (t0 + DOUBLE_CLICK_TIMEOUT)
+        .checked_sub(Duration::from_millis(10))
+        .expect("deadline stays valid");
+    assert!(state.due_long_presses(before_timeout).is_empty());
+    emit_due_long_presses(
+        &mut state,
+        t0 + DOUBLE_CLICK_TIMEOUT + Duration::from_millis(10),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Copy]);
+
+    // 3. Custom debounce_ms overrides default timeout
+    let custom = Binding::MultiClick(
+        MultiClickBinding::new(Action::Copy, Action::Paste).with_debounce(Some(150)),
+    );
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p1 = hook_press_bound(1, &custom);
+    process_input(&mut state, ButtonInput::Down(p1.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(&mut state, release_at(&p1, t0), &mut |e| events.push(e));
+    emit_due_long_presses(&mut state, t0 + Duration::from_millis(160), &mut |e| {
+        events.push(e);
+    });
+    assert_eq!(triggered(&events), [&Action::Copy]);
+}
+
+#[test]
+fn multi_click_triple_and_hold_fire_expected_actions() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+
+    let release_at = |press: &ActivePress, at: Instant| ButtonInput::Up {
+        key: press.token.key.clone(),
+        released_at: at,
+    };
+
+    let triple = Binding::MultiClick(MultiClickBinding::with_triple_and_hold(
+        Action::Copy,
+        Action::Paste,
+        Some(Action::Cut),
+        Some(Action::MissionControl),
+    ));
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    for id in 1..=3 {
+        let p = hook_press_bound(id, &triple);
+        process_input(&mut state, ButtonInput::Down(p.clone()), &mut |e| {
+            events.push(e);
+        });
+        process_input(
+            &mut state,
+            release_at(&p, t0 + Duration::from_millis(id * 20)),
+            &mut |e| events.push(e),
+        );
+    }
+    assert_eq!(triggered(&events), [&Action::Cut]);
+
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    for id in 1..=2 {
+        let p = hook_press_bound(id, &triple);
+        process_input(&mut state, ButtonInput::Down(p.clone()), &mut |e| {
+            events.push(e);
+        });
+        process_input(
+            &mut state,
+            release_at(&p, t0 + Duration::from_millis(id * 20)),
+            &mut |e| events.push(e),
+        );
+    }
+    assert!(triggered(&events).is_empty());
+    emit_due_long_presses(
+        &mut state,
+        t0 + Duration::from_millis(40) + DOUBLE_CLICK_TIMEOUT + Duration::from_millis(10),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::Paste]);
+
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let p = ActivePress {
+        token: PressToken::hook_for_test(1, ButtonId::Back),
+        behavior: PressBehavior::new(Some(&triple), t0),
+        target: ActionDispatchTarget::Keyboard,
+    };
+    process_input(&mut state, ButtonInput::Down(p), &mut |e| events.push(e));
+    emit_due_long_presses(
+        &mut state,
+        t0 + LONG_PRESS_THRESHOLD + Duration::from_millis(10),
+        &mut |e| events.push(e),
+    );
+    assert_eq!(triggered(&events), [&Action::MissionControl]);
+}
+
+#[test]
+fn a_pointer_change_cancels_a_released_click_that_is_still_waiting() {
+    use openlogi_core::binding::{DOUBLE_CLICK_TIMEOUT, MultiClickBinding};
+    use openlogi_hook::PointerTarget;
+
+    let binding = Binding::MultiClick(MultiClickBinding::new(Action::Copy, Action::Paste));
+    let t0 = Instant::now();
+    let mut state = ButtonState::default();
+    let mut events = Vec::new();
+    let press = ActivePress {
+        token: PressToken::hook_for_test(1, ButtonId::Back),
+        behavior: PressBehavior::new(Some(&binding), t0),
+        target: ActionDispatchTarget::Pointer {
+            target: PointerTarget::Window {
+                process_id: 41,
+                window_id: 7,
+            },
+            focus: crate::runtime::FocusBinding::Distinct,
+            fallback_safari_pid: None,
+        },
+    };
+    process_input(&mut state, ButtonInput::Down(press.clone()), &mut |e| {
+        events.push(e);
+    });
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: press.token.key.clone(),
+            released_at: t0,
+        },
+        &mut |e| events.push(e),
+    );
+
+    assert_eq!(state.cancel_pointer_except(PointerTarget::Desktop).len(), 1);
+    emit_due_long_presses(&mut state, t0 + DOUBLE_CLICK_TIMEOUT, &mut |e| {
+        events.push(e);
+    });
+    assert!(triggered(&events).is_empty());
+}

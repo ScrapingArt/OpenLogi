@@ -43,6 +43,44 @@ impl Config {
             .insert(button, binding);
     }
 
+    /// Double-click debounce duration in milliseconds configured for `button`
+    /// on `device_key`, or `None` when using the default.
+    #[must_use]
+    pub fn button_debounce_ms(&self, device_key: &str, button: ButtonId) -> Option<u32> {
+        self.devices
+            .get(device_key)
+            .and_then(|d| d.button_debounce.get(&button).copied())
+    }
+
+    /// Double-click debounce duration configured for `button` on `device_key`,
+    /// falling back to
+    /// [`DEFAULT_DOUBLE_CLICK_TIMEOUT`](crate::binding::DEFAULT_DOUBLE_CLICK_TIMEOUT).
+    #[must_use]
+    pub fn button_debounce(&self, device_key: &str, button: ButtonId) -> std::time::Duration {
+        self.button_debounce_ms(device_key, button)
+            .map_or(crate::binding::DEFAULT_DOUBLE_CLICK_TIMEOUT, |ms| {
+                std::time::Duration::from_millis(u64::from(ms))
+            })
+    }
+
+    /// Set double-click debounce duration in milliseconds (clamped to
+    /// `150..=1000`) for `button` on `device_key`.
+    pub fn set_button_debounce(&mut self, device_key: &str, button: ButtonId, debounce_ms: u32) {
+        let clamped = debounce_ms.clamp(150, 1000);
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .button_debounce
+            .insert(button, clamped);
+    }
+
+    /// Clear any per-button debounce override for `button` on `device_key`.
+    pub fn clear_button_debounce(&mut self, device_key: &str, button: ButtonId) {
+        if let Some(dev) = self.devices.get_mut(device_key) {
+            dev.button_debounce.remove(&button);
+        }
+    }
+
     /// Actions Ring settings for `device_key`, falling back to defaults when
     /// the device has no saved ring configuration.
     #[must_use]
@@ -776,5 +814,36 @@ mod tests {
         config.unlink_host_switch_target("keyboard", "mouse-b");
         config.unlink_host_switch_target("keyboard", "missing");
         assert_eq!(config.host_switch_targets("keyboard"), ["mouse-a"]);
+    }
+
+    #[test]
+    fn button_debounce_accessors_clamp_and_clear() {
+        use crate::binding::{ButtonId, DEFAULT_DOUBLE_CLICK_TIMEOUT};
+
+        let mut config = Config::ephemeral();
+        assert_eq!(config.button_debounce_ms("mouse", ButtonId::Back), None);
+        assert_eq!(
+            config.button_debounce("mouse", ButtonId::Back),
+            DEFAULT_DOUBLE_CLICK_TIMEOUT
+        );
+
+        config.set_button_debounce("mouse", ButtonId::Back, 50);
+        assert_eq!(
+            config.button_debounce_ms("mouse", ButtonId::Back),
+            Some(150)
+        );
+        config.set_button_debounce("mouse", ButtonId::Back, 2000);
+        assert_eq!(
+            config.button_debounce_ms("mouse", ButtonId::Back),
+            Some(1000)
+        );
+        config.set_button_debounce("mouse", ButtonId::Back, 250);
+        assert_eq!(
+            config.button_debounce("mouse", ButtonId::Back),
+            std::time::Duration::from_millis(250)
+        );
+
+        config.clear_button_debounce("mouse", ButtonId::Back);
+        assert_eq!(config.button_debounce_ms("mouse", ButtonId::Back), None);
     }
 }

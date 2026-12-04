@@ -282,16 +282,39 @@ pub(super) fn process_input(
 ) {
     match input {
         ButtonInput::Down(press) => {
-            if let Some(stale) = state.press(press.clone()) {
+            let new_press = if let Some(existing) =
+                state.take_awaiting_multi_click(&press.token.key)
+                && let Some(binding) = existing.multi_click_binding().cloned()
+            {
+                let next_count = existing.multi_click_count().saturating_add(1);
+                let hold_deadline = binding
+                    .hold()
+                    .map(|_| Instant::now() + openlogi_core::binding::LONG_PRESS_THRESHOLD);
+                ActivePress {
+                    token: press.token.clone(),
+                    behavior: PressBehavior::MultiClickPending {
+                        binding,
+                        count: next_count,
+                        hold_deadline,
+                    },
+                    target: press.target,
+                }
+            } else {
+                press
+            };
+            if let Some(stale) = state.press(new_press.clone()) {
                 emit(ButtonRuntimeEvent::Ended {
                     press: stale,
                     reason: EndReason::Canceled(CancelReason::RepeatedDown),
                 });
             }
-            emit(ButtonRuntimeEvent::Started(press));
+            emit(ButtonRuntimeEvent::Started(new_press));
         }
         ButtonInput::Up { key, released_at } => {
             if let Some(mut press) = state.release(&key) {
+                if handle_multi_click_up(state, &press, released_at, emit) {
+                    return;
+                }
                 if let Some(action) = press.fire_long(released_at) {
                     emit(ButtonRuntimeEvent::Triggered {
                         press: press.clone(),
@@ -328,9 +351,58 @@ pub(super) fn emit_selected_long_presses(
     now: Instant,
     emit: &mut impl FnMut(ButtonRuntimeEvent),
 ) {
-    for (press, action) in state.fire_selected_long_presses(tokens, now) {
-        emit(ButtonRuntimeEvent::Triggered { press, action });
+    for (press, action, was_awaiting) in state.fire_selected_long_presses(tokens, now) {
+        emit(ButtonRuntimeEvent::Triggered {
+            press: press.clone(),
+            action,
+        });
+        if was_awaiting {
+            emit(ButtonRuntimeEvent::Ended {
+                press,
+                reason: EndReason::Released,
+            });
+        }
     }
+}
+
+fn handle_multi_click_up(
+    state: &mut ButtonState,
+    press: &ActivePress,
+    released_at: Instant,
+    emit: &mut impl FnMut(ButtonRuntimeEvent),
+) -> bool {
+    let PressBehavior::MultiClickPending { binding, count, .. } = &press.behavior else {
+        return false;
+    };
+    let count = *count;
+    let binding = binding.clone();
+    if count == 1 || (count == 2 && binding.triple().is_some()) {
+        let awaiting = ActivePress {
+            token: press.token.clone(),
+            behavior: PressBehavior::MultiClickAwaiting {
+                deadline: released_at + binding.debounce(),
+                binding,
+                count,
+            },
+            target: press.target,
+        };
+        state.press(awaiting);
+        return true;
+    }
+    let action = if count == 2 {
+        binding.double().clone()
+    } else {
+        binding.triple().unwrap_or_else(|| binding.double()).clone()
+    };
+    emit(ButtonRuntimeEvent::Triggered {
+        press: press.clone(),
+        action,
+    });
+    emit(ButtonRuntimeEvent::Ended {
+        press: press.clone(),
+        reason: EndReason::Released,
+    });
+    true
 }
 
 fn emit_released(press: ActivePress, emit: &mut impl FnMut(ButtonRuntimeEvent)) {

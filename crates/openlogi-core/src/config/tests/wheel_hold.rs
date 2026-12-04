@@ -97,6 +97,32 @@ fn a_long_press_keeps_its_short_action_as_the_click() {
 }
 
 #[test]
+fn set_wheel_hold_mode_switches_horizontal_scroll_zoom_and_none() {
+    use crate::binding::HeldWheel;
+
+    let mut cfg = Config::default();
+    cfg.set_binding(KEY, ButtonId::Back, Binding::Single(Action::Copy));
+
+    cfg.set_wheel_hold_mode(KEY, ButtonId::Back, Some(HeldWheel::Zoom));
+    assert_eq!(
+        cfg.stored_bindings(KEY).get(&ButtonId::Back),
+        Some(&Binding::WheelHold(WheelHoldBinding::zoom(Action::Copy)))
+    );
+
+    cfg.set_wheel_hold_mode(KEY, ButtonId::Back, Some(HeldWheel::HorizontalScroll));
+    assert_eq!(
+        cfg.stored_bindings(KEY).get(&ButtonId::Back),
+        Some(&wheel_hold(Action::Copy))
+    );
+
+    cfg.set_wheel_hold_mode(KEY, ButtonId::Back, None);
+    assert_eq!(
+        cfg.stored_bindings(KEY).get(&ButtonId::Back),
+        Some(&Binding::Single(Action::Copy))
+    );
+}
+
+#[test]
 fn wheel_hold_takes_a_button_out_of_gesture_mode_and_keeps_its_arms() {
     let mut cfg = Config::default();
     cfg.set_binding(KEY, ButtonId::Back, Binding::Single(Action::Paste));
