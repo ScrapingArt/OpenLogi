@@ -225,6 +225,86 @@ fn slide_frames_carry_progress_phase_and_an_exit_velocity_on_end() {
 }
 
 #[test]
+fn slide_end_at_zero_progress_sets_zero_exit_velocity_in_both_layouts() {
+    let field_end = slide_event(SlideFrame {
+        phase: SlidePhase::Ended,
+        progress: 0.0,
+        at: Duration::ZERO,
+    })
+    .expect("CGEvent allocation");
+    assert_eq!(
+        CGEvent::double_value_field(Some(&field_end), CGEventField(129)).to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        CGEvent::double_value_field(Some(&field_end), CGEventField(130)).to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    autoreleasepool(|_| {
+        let Some(copy_hid) = hid_swipe_reader() else {
+            return;
+        };
+        for natural in [true, false] {
+            let swipe = HidSwipe::new(natural).expect("HidSwipe");
+            let event = swipe.event(4, 0.0).expect("HIDEvent-backed CGEvent");
+            let reading = read_hid_swipe(copy_hid, &event);
+            assert_eq!(reading.phase, 4);
+            assert_eq!(
+                reading.velocity.map(|(x, y)| (x.to_bits(), y.to_bits())),
+                Some((0.0_f64.to_bits(), 0.0_f64.to_bits())),
+                "zero-progress end phase must carry zero exit velocity (natural={natural})"
+            );
+        }
+    });
+}
+
+#[test]
+fn live_drag_event_encodes_phases_and_zero_velocity_spring_back() {
+    let began =
+        live_drag_event(0.15, crate::inject::LiveDragPhase::Began).expect("live drag began");
+    let changed =
+        live_drag_event(-0.4, crate::inject::LiveDragPhase::Changed).expect("live drag changed");
+    let ended_zero =
+        live_drag_event(0.0, crate::inject::LiveDragPhase::Ended).expect("live drag ended");
+    autoreleasepool(|_| match *DOCK_SWIPE_LAYOUT {
+        DockSwipeLayout::Fields => {
+            assert_eq!(
+                CGEvent::integer_value_field(Some(&began), CGEventField(132)),
+                1
+            );
+            assert_eq!(
+                CGEvent::integer_value_field(Some(&changed), CGEventField(132)),
+                2
+            );
+            assert_eq!(
+                CGEvent::integer_value_field(Some(&ended_zero), CGEventField(132)),
+                4
+            );
+            assert_eq!(
+                CGEvent::double_value_field(Some(&ended_zero), CGEventField(129)).to_bits(),
+                0.0_f64.to_bits()
+            );
+        }
+        DockSwipeLayout::HidEvent => {
+            let Some(copy_hid) = hid_swipe_reader() else {
+                return;
+            };
+            assert_eq!(read_hid_swipe(copy_hid, &began).phase, 1);
+            assert_eq!(read_hid_swipe(copy_hid, &changed).phase, 2);
+            let ended_reading = read_hid_swipe(copy_hid, &ended_zero);
+            assert_eq!(ended_reading.phase, 4);
+            assert_eq!(
+                ended_reading
+                    .velocity
+                    .map(|(x, y)| (x.to_bits(), y.to_bits())),
+                Some((0.0_f64.to_bits(), 0.0_f64.to_bits()))
+            );
+        }
+    });
+}
+
+#[test]
 fn an_instant_switch_keeps_its_two_frames() {
     for direction in [Direction::Previous, Direction::Next] {
         let output =

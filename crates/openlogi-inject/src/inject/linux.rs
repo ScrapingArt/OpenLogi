@@ -227,6 +227,7 @@ fn dispatch_generic_linux_native(action: &Action, native: NativeAction) {
         }
         // logind Suspend() via the system bus.
         NativeAction::Sleep => sleep_system(),
+        NativeAction::SmartZoom => skip_unsupported_native(action),
     }
 }
 
@@ -245,6 +246,7 @@ fn dispatch_hyprland_native(action: &Action, native: NativeAction) {
             press_key(&[], KeyCode::KEY_SYSRQ);
         }
         NativeAction::Sleep => sleep_system(),
+        NativeAction::SmartZoom => skip_unsupported_native(action),
     }
 }
 
@@ -700,6 +702,8 @@ fn click(button: KeyCode) {
     emit(&[key_ev(button, 1), syn()]);
     emit(&[key_ev(button, 0), syn()]);
 }
+
+pub(super) fn post_live_space_drag(_progress: f64, _phase: super::LiveDragPhase) {}
 
 pub(super) fn post_scroll(delta: ScrollDelta) {
     let ScrollDelta::WheelTicks { .. } = delta else {

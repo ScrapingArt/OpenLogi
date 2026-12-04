@@ -296,6 +296,10 @@ fn dispatch_native(native: NativeAction) {
         NativeAction::Sleep => {
             tracing::debug!("Sleep has no Windows synthesis yet — action skipped");
         }
+        // Smart Zoom is a trackpad gesture with no Windows equivalent.
+        NativeAction::SmartZoom => {
+            tracing::debug!("SmartZoom has no Windows equivalent — action skipped");
+        }
     }
 }
 
@@ -493,6 +497,8 @@ fn dispatch_scroll(dx: i8, dy: i8) {
         send_inputs(&inputs);
     }
 }
+
+pub(super) fn post_live_space_drag(_progress: f64, _phase: super::LiveDragPhase) {}
 
 pub(super) fn post_scroll(delta: ScrollDelta) {
     let ScrollDelta::WheelTicks { .. } = delta else {

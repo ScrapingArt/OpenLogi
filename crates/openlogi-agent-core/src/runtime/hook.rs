@@ -4,6 +4,7 @@
 //! and converts callback-thread mouse/key input into the shared action runtime.
 
 mod diverted;
+mod live_drag;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,6 +32,7 @@ use super::{
 use crate::event_monitor::SharedEventMonitor;
 use crate::flow::FlowInput;
 pub(crate) use diverted::DivertedButtons;
+use live_drag::{LiveDragPhase, LiveSpaceDrag};
 
 /// The button maps and HID++ capture observations the OS-hook callback reads,
 /// kept behind ONE lock so a config rebuild publishes one coherent snapshot. A
@@ -163,6 +165,7 @@ struct GestureHold {
     started_at: Instant,
     press: PressToken,
     swipe: SwipeAccumulator,
+    live_drag: LiveSpaceDrag,
 }
 
 impl GestureHold {
@@ -174,14 +177,18 @@ impl GestureHold {
             started_at: now,
             press,
             swipe,
+            live_drag: LiveSpaceDrag::with_started_at(now),
         }
     }
 
-    /// End the hold, returning its exact token and whether it was a click. A
-    /// hold that committed a swipe returns `false`.
-    fn end(mut self) -> (PressToken, bool) {
-        let was_click = self.swipe.end();
-        (self.press, was_click)
+    /// End the hold, returning its exact token, whether it was a click, and any
+    /// final live-drag frame to post. A hold that committed a swipe or live drag
+    /// returns `false` for `was_click`.
+    fn end(mut self) -> (PressToken, bool, Option<(f64, LiveDragPhase)>) {
+        let live_drag = self.live_drag.finish();
+        let was_swipe = self.swipe.end();
+        let was_click = was_swipe && live_drag.is_none();
+        (self.press, was_click, live_drag)
     }
 }
 
@@ -265,8 +272,12 @@ fn press_transition(phase: Option<&PressPhase>, event: PressEvent) -> NextPhase 
 /// The admission of a gesture press to its thread's one hold.
 enum HoldAdmission {
     Begin,
-    /// Begin after ending another button's stale hold, whose press this is.
-    Replace(PressToken),
+    /// Begin after ending another button's stale hold, whose press and
+    /// optional live-drag cancellation frame this carries.
+    Replace {
+        press: PressToken,
+        live_drag_end: Option<(f64, LiveDragPhase)>,
+    },
     Refuse,
 }
 
@@ -313,8 +324,9 @@ impl ButtonPresses {
         self.phases.remove(&(id, Some(source.clone())))
     }
 
-    /// The OS interrupted capture: a hold ends without firing anything.
-    fn interrupt(&mut self) {
+    /// The OS interrupted capture: a hold ends without firing anything,
+    /// returning any live-drag cancellation frames to post.
+    fn interrupt(&mut self) -> Vec<(f64, LiveDragPhase)> {
         let ended: Vec<PressKey> = self
             .phases
             .iter()
@@ -326,9 +338,15 @@ impl ButtonPresses {
                 (!keep).then_some(key.clone())
             })
             .collect();
+        let mut live_drags = Vec::new();
         for key in ended {
-            self.phases.remove(&key);
+            if let Some(PressPhase::HeldAsGesture { mut hold }) = self.phases.remove(&key)
+                && let Some(frame) = hold.live_drag.cancel()
+            {
+                live_drags.push(frame);
+            }
         }
+        live_drags
     }
 
     /// Apply `event` to `key`, returning the phase it ended or displaced.
@@ -376,8 +394,57 @@ impl ButtonPresses {
         if now.saturating_duration_since(started_at) < HOLD_STALE_AFTER {
             return HoldAdmission::Refuse;
         }
-        self.phases.remove(&(button, held));
-        HoldAdmission::Replace(stale)
+        let live_drag_end = match self.phases.remove(&(button, held)) {
+            Some(PressPhase::HeldAsGesture { mut hold }) => hold.live_drag.cancel(),
+            _ => None,
+        };
+        HoldAdmission::Replace {
+            press: stale,
+            live_drag_end,
+        }
+    }
+
+    /// Return the held gesture button and whether its live drag is active.
+    fn held_live_drag_state(&self) -> Option<(ButtonId, bool)> {
+        self.phases
+            .iter()
+            .find_map(|(&(button, _), phase)| match phase {
+                PressPhase::HeldAsGesture { hold } => Some((button, hold.live_drag.is_active())),
+                _ => None,
+            })
+    }
+
+    /// Feed pointer motion into the active hold's live-drag state machine.
+    fn update_live_drag(&mut self, dx: f64, dy: f64) -> (Option<(f64, LiveDragPhase)>, bool) {
+        let Some(hold) = self.phases.iter_mut().find_map(|(_, phase)| match phase {
+            PressPhase::HeldAsGesture { hold } => Some(hold),
+            _ => None,
+        }) else {
+            return (None, false);
+        };
+        let frame = hold.live_drag.update(dx, dy);
+        (frame, hold.live_drag.is_active())
+    }
+
+    #[cfg(test)]
+    fn backdate_holds_for_test(&mut self) {
+        for phase in self.phases.values_mut() {
+            if let PressPhase::HeldAsGesture { hold } = phase {
+                hold.swipe.backdate_hold_for_test();
+                hold.live_drag.backdate_hold_for_test();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn age_holds_for_test(&mut self, age: Duration) {
+        for phase in self.phases.values_mut() {
+            if let PressPhase::HeldAsGesture { hold } = phase
+                && let Some(aged) = Instant::now().checked_sub(age)
+            {
+                hold.started_at = aged;
+            }
+        }
     }
 
     /// Feed a pointer-move delta into the hold, tagging a committed swipe with
@@ -485,6 +552,30 @@ fn try_queue_action(
     }
 }
 
+/// Emit a live Space drag frame on macOS; no-op elsewhere.
+fn post_live_space_drag_hook(progress: f64, phase: LiveDragPhase) {
+    #[cfg(target_os = "macos")]
+    openlogi_inject::post_live_space_drag(progress, phase);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (progress, phase);
+}
+
+/// Whether `button`'s gesture map binds Left/Right to desktop Space switching.
+fn is_space_gesture_binding(
+    gestures: &BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
+    button: ButtonId,
+) -> bool {
+    gestures.get(&button).is_some_and(|dirs| {
+        matches!(
+            dirs.get(&GestureDirection::Left),
+            Some(Action::PreviousDesktop)
+        ) && matches!(
+            dirs.get(&GestureDirection::Right),
+            Some(Action::NextDesktop)
+        )
+    })
+}
+
 /// Remap path for Middle/Back/Forward. Must stay lock-light and non-blocking.
 fn handle_button(
     id: ButtonId,
@@ -494,6 +585,32 @@ fn handle_button(
     hooks: &SharedHookMaps,
     dispatcher: &ActionDispatcher,
     capture_safari_pid: impl FnOnce() -> Option<i32>,
+) -> EventDisposition {
+    handle_button_with(
+        id,
+        pressed,
+        device,
+        invalidated_sources,
+        hooks,
+        dispatcher,
+        capture_safari_pid,
+        post_live_space_drag_hook,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "seams for Safari PID lookup and live-drag emission keep tests side-effect-free"
+)]
+fn handle_button_with(
+    id: ButtonId,
+    pressed: bool,
+    device: Option<&EventDevice>,
+    invalidated_sources: &[EventDevice],
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+    capture_safari_pid: impl FnOnce() -> Option<i32>,
+    mut emit_live_drag: impl FnMut(f64, LiveDragPhase),
 ) -> EventDisposition {
     // Primary L/R always pass through (suppressing them would brick the mouse).
     if !id.is_os_hook_button() {
@@ -506,7 +623,10 @@ fn handle_button(
     for source in invalidated_sources {
         let phase = PRESSES.with_borrow_mut(|presses| presses.take_source(id, source));
         match phase {
-            Some(PressPhase::HeldAsGesture { hold }) => {
+            Some(PressPhase::HeldAsGesture { mut hold }) => {
+                if let Some((progress, phase)) = hold.live_drag.cancel() {
+                    emit_live_drag(progress, phase);
+                }
                 dispatcher.cancel_stale_hook_press(&hold.press);
             }
             Some(PressPhase::Suppressed { press }) => {
@@ -521,7 +641,7 @@ fn handle_button(
     if !pressed {
         // Drop the PRESSES borrow before any queueing (re-entrancy freeze hazard).
         let released = PRESSES.with_borrow_mut(|presses| presses.release_at(id, device));
-        return end_press(id, device, released, hooks, dispatcher);
+        return end_press(id, device, released, hooks, dispatcher, &mut emit_live_drag);
     }
     // `try_read` only: a blocking read on the tap thread freezes every pointer
     // event while a config rebuild holds the write lock. Fail open if unavailable.
@@ -544,6 +664,7 @@ fn handle_button(
             is_gesture,
             ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
             dispatcher,
+            &mut emit_live_drag,
         ),
     };
     let disposition = phase.disposition();
@@ -555,8 +676,13 @@ fn handle_button(
         PressPhase::HeldAsGesture { .. } | PressPhase::Suppressed { .. }
     );
     let displaced = PRESSES.with_borrow_mut(|presses| presses.press_at(id, device, phase));
-    if !restarted && let Some(PressPhase::HeldAsGesture { hold }) = displaced {
-        dispatcher.cancel_stale_hook_press(&hold.press);
+    if let Some(PressPhase::HeldAsGesture { mut hold }) = displaced {
+        if let Some((progress, phase)) = hold.live_drag.cancel() {
+            emit_live_drag(progress, phase);
+        }
+        if !restarted {
+            dispatcher.cancel_stale_hook_press(&hold.press);
+        }
     }
     disposition
 }
@@ -570,6 +696,7 @@ fn start_press(
     is_gesture: bool,
     target: ActionDispatchTarget,
     dispatcher: &ActionDispatcher,
+    emit_live_drag: &mut impl FnMut(f64, LiveDragPhase),
 ) -> PressPhase {
     if is_gesture {
         // A refused admission — a second gesture button, or the same button
@@ -580,8 +707,15 @@ fn start_press(
         match PRESSES.with_borrow_mut(|presses| presses.admit_from(id, device, now)) {
             HoldAdmission::Refuse => {}
             admission => {
-                if let HoldAdmission::Replace(stale) = &admission {
-                    dispatcher.cancel_stale_hook_press(stale);
+                if let HoldAdmission::Replace {
+                    press: stale,
+                    live_drag_end,
+                } = admission
+                {
+                    if let Some((progress, phase)) = live_drag_end {
+                        emit_live_drag(progress, phase);
+                    }
+                    dispatcher.cancel_stale_hook_press(&stale);
                 }
                 return dispatcher
                     .try_hook_button_down(device, id, None, target)
@@ -611,6 +745,7 @@ fn end_press(
     released: Option<PressPhase>,
     hooks: &SharedHookMaps,
     dispatcher: &ActionDispatcher,
+    emit_live_drag: &mut impl FnMut(f64, LiveDragPhase),
 ) -> EventDisposition {
     let Some(phase) = released else {
         return EventDisposition::PassThrough;
@@ -618,7 +753,10 @@ fn end_press(
     let disposition = phase.disposition();
     match phase {
         PressPhase::HeldAsGesture { hold } => {
-            let (press, was_click) = hold.end();
+            let (press, was_click, live_drag) = hold.end();
+            if let Some((progress, phase)) = live_drag {
+                emit_live_drag(progress, phase);
+            }
             if was_click {
                 let action = hooks
                     .try_read()
@@ -663,6 +801,45 @@ fn handle_moved(
     hooks: &SharedHookMaps,
     dispatcher: &ActionDispatcher,
 ) -> EventDisposition {
+    handle_moved_with(
+        delta_x,
+        delta_y,
+        hooks,
+        dispatcher,
+        post_live_space_drag_hook,
+    )
+}
+
+fn handle_moved_with(
+    delta_x: i32,
+    delta_y: i32,
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+    mut emit_live_drag: impl FnMut(f64, LiveDragPhase),
+) -> EventDisposition {
+    if cfg!(any(target_os = "macos", test)) {
+        let held = PRESSES.with_borrow(ButtonPresses::held_live_drag_state);
+        let should_track_live_drag = match held {
+            Some((_, true)) => true,
+            Some((button, false)) => hooks
+                .try_read()
+                .is_ok_and(|maps| is_space_gesture_binding(&maps.gestures, button)),
+            None => false,
+        };
+        if should_track_live_drag {
+            let (frame, active) = PRESSES.with_borrow_mut(|presses| {
+                presses.update_live_drag(f64::from(delta_x), f64::from(delta_y))
+            });
+            if let Some((progress, phase)) = frame {
+                emit_live_drag(progress, phase);
+                return EventDisposition::PassThrough;
+            }
+            if active {
+                return EventDisposition::PassThrough;
+            }
+        }
+    }
+
     let commit = PRESSES.with_borrow_mut(|presses| presses.accumulate(delta_x, delta_y));
     if let Some((press, button, dir)) = commit {
         let action = hooks.try_read().ok().map(|m| {
@@ -676,6 +853,19 @@ fn handle_moved(
             dispatcher.try_dispatch_while_pressed(&press, &action);
         }
     }
+    EventDisposition::PassThrough
+}
+
+fn handle_capture_interrupted_with(
+    dispatcher: &ActionDispatcher,
+    mut emit_live_drag: impl FnMut(f64, LiveDragPhase),
+) -> EventDisposition {
+    let live_drags = PRESSES.with_borrow_mut(ButtonPresses::interrupt);
+    for (progress, phase) in live_drags {
+        emit_live_drag(progress, phase);
+    }
+    HELD_KEYS.with_borrow_mut(HashSet::clear);
+    dispatcher.cancel_hook_thread_buttons();
     EventDisposition::PassThrough
 }
 
@@ -783,11 +973,10 @@ pub fn start(
                     handle_moved(delta_x, delta_y, &hooks, &dispatcher)
                 }
                 MouseEvent::CaptureInterrupted => {
-                    PRESSES.with_borrow_mut(ButtonPresses::interrupt);
-                    HELD_KEYS.with_borrow_mut(HashSet::clear);
-                    dispatcher.cancel_hook_thread_buttons();
+                    let disposition =
+                        handle_capture_interrupted_with(&dispatcher, post_live_space_drag_hook);
                     scroll.cancel_hooks();
-                    EventDisposition::PassThrough
+                    disposition
                 }
                 MouseEvent::Scroll {
                     delta,

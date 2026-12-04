@@ -206,3 +206,19 @@ fn keypad_events_keep_their_identity_on_both_edges() {
         }
     }
 }
+
+#[test]
+fn smart_zoom_event_sets_gesture_type_subtype_and_user_data() {
+    use objc2_core_graphics::{CGEvent as ObjcCGEvent, CGEventField, CGEventType};
+
+    let event = super::smart_zoom::smart_zoom_event().expect("Smart Zoom CGEvent");
+    assert_eq!(ObjcCGEvent::r#type(Some(&event)), CGEventType(29));
+    assert_eq!(
+        ObjcCGEvent::integer_value_field(Some(&event), CGEventField(110)),
+        22
+    );
+    assert_eq!(
+        ObjcCGEvent::integer_value_field(Some(&event), CGEventField::EventSourceUserData),
+        crate::SYNTHETIC_EVENT_USER_DATA
+    );
+}

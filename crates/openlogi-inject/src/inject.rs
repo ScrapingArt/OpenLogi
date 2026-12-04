@@ -432,8 +432,8 @@ fn run_workflow(steps: &[WorkflowStep]) {
 /// the fallback is Super+Ctrl+L). Helpers run asynchronously with a bounded
 /// wait, then fall back to their compositor shortcut. Otherwise macOS-only
 /// window manager actions (`MissionControl`, `AppExpose`, `ShowDesktop`,
-/// `LaunchpadShow`) have no universal Linux equivalent and are silently skipped
-/// (debug-logged). `CustomShortcut` maps macOS `kVK_*` codes to Linux key codes;
+/// `LaunchpadShow`, `SmartZoom`) have no universal Linux equivalent and are
+/// silently skipped (debug-logged). `CustomShortcut` maps macOS `kVK_*` codes to Linux key codes;
 /// macOS Cmd maps to Ctrl.
 ///
 /// On Windows, key and mouse events are synthesised via `SendInput`. The
@@ -1033,6 +1033,41 @@ pub fn post_scroll(delta: ScrollDelta) {
         }
         _ => {
             let _ = delta;
+        }
+    }
+}
+
+/// Lifecycle phase of a continuous 1:1 live Space drag gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveDragPhase {
+    /// Initial frame when horizontal motion breaks the drag deadband.
+    Began,
+    /// Ongoing tracking frames following cursor movement.
+    Changed,
+    /// Final release or cancellation frame completing or springing back the gesture.
+    Ended,
+}
+
+/// Post one real-time frame of a continuous 1:1 Space drag on macOS.
+///
+/// `progress` is normalized signed travel in `[-1.0, 1.0]`. Non-finite values
+/// are ignored at this I/O boundary. No-op on Linux and Windows.
+pub fn post_live_space_drag(progress: f64, phase: LiveDragPhase) {
+    if !progress.is_finite() {
+        return;
+    }
+    cfg_select! {
+        target_os = "macos" => {
+            macos::post_live_space_drag(progress, phase);
+        }
+        target_os = "linux" => {
+            linux::post_live_space_drag(progress, phase);
+        }
+        target_os = "windows" => {
+            windows::post_live_space_drag(progress, phase);
+        }
+        _ => {
+            let _ = (progress, phase);
         }
     }
 }

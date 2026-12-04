@@ -79,7 +79,10 @@ fn held_for_swipe(press: PressToken) -> PressPhase {
 /// other release.
 fn ended_hold(released: Option<PressPhase>) -> Option<(PressToken, bool)> {
     match released? {
-        PressPhase::HeldAsGesture { hold } => Some(hold.end()),
+        PressPhase::HeldAsGesture { hold } => {
+            let (press, was_click, _) = hold.end();
+            Some((press, was_click))
+        }
         _ => None,
     }
 }
@@ -213,7 +216,7 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
     );
 
     let replacement = token(2, ButtonId::Forward);
-    let HoldAdmission::Replace(stale) =
+    let HoldAdmission::Replace { press: stale, .. } =
         presses.admit_gesture(ButtonId::Forward, pressed_at + HOLD_STALE_AFTER)
     else {
         panic!("an aged hold must yield to a new press");
@@ -1368,4 +1371,314 @@ fn middle_button_press_from_mouse_records_scroll_disturbance() {
     assert!(scroll.middle_press_disturbs());
 
     scroll_runtime.shutdown();
+}
+
+#[test]
+fn live_drag_activates_for_space_gesture_and_snaps_on_release() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Left, Action::PreviousDesktop),
+                (GestureDirection::Right, Action::NextDesktop),
+                (GestureDirection::Up, Action::MissionControl),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let mouse = m650_bluetooth();
+    let mut frames = Vec::new();
+
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+
+    // Rapid motion before GESTURE_HOLD_FOR_SWIPE does not begin live drag.
+    assert_eq!(
+        handle_moved_with(30, 0, &hooks, &dispatcher, &mut |p, ph| frames
+            .push((p, ph))),
+        EventDisposition::PassThrough
+    );
+    assert!(frames.is_empty());
+
+    // Backdate hold past GESTURE_HOLD_FOR_SWIPE and move horizontally past deadband.
+    PRESSES.with_borrow_mut(ButtonPresses::backdate_holds_for_test);
+    assert_eq!(
+        handle_moved_with(50, 0, &hooks, &dispatcher, &mut |p, ph| frames
+            .push((p, ph))),
+        EventDisposition::PassThrough
+    );
+    assert_eq!(
+        handle_moved_with(500, 0, &hooks, &dispatcher, &mut |p, ph| frames
+            .push((p, ph))),
+        EventDisposition::PassThrough
+    );
+    assert_eq!(
+        frames,
+        vec![(0.2, LiveDragPhase::Began), (1.0, LiveDragPhase::Changed),]
+    );
+    frames.clear();
+
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            false,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert_eq!(frames, vec![(1.0, LiveDragPhase::Ended)]);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Ended { .. })
+    ));
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn live_drag_vertical_move_still_triggers_swipe_not_live_drag() {
+    use super::super::button::ButtonRuntimeEvent;
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([(
+            ButtonId::Back,
+            BTreeMap::from([
+                (GestureDirection::Left, Action::PreviousDesktop),
+                (GestureDirection::Right, Action::NextDesktop),
+                (GestureDirection::Up, Action::MissionControl),
+            ]),
+        )]),
+        ..HookMaps::default()
+    }));
+    let mouse = m650_bluetooth();
+    let mut frames = Vec::new();
+
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+
+    PRESSES.with_borrow_mut(ButtonPresses::backdate_holds_for_test);
+    assert_eq!(
+        handle_moved_with(
+            5,
+            -(GESTURE_SWIPE_THRESHOLD + 10),
+            &hooks,
+            &dispatcher,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::PassThrough
+    );
+    assert!(frames.is_empty(), "vertical move must not begin live drag");
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            false,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert!(frames.is_empty());
+    assert!(owner.shutdown());
+}
+
+fn space_gesture_hooks() -> SharedHookMaps {
+    Arc::new(RwLock::new(HookMaps {
+        gestures: BTreeMap::from([
+            (
+                ButtonId::Back,
+                BTreeMap::from([
+                    (GestureDirection::Left, Action::PreviousDesktop),
+                    (GestureDirection::Right, Action::NextDesktop),
+                ]),
+            ),
+            (
+                ButtonId::Forward,
+                BTreeMap::from([
+                    (GestureDirection::Left, Action::PreviousDesktop),
+                    (GestureDirection::Right, Action::NextDesktop),
+                ]),
+            ),
+        ]),
+        ..HookMaps::default()
+    }))
+}
+
+/// Start a Back gesture hold and advance live drag past `SNAP_THRESHOLD` (0.5 >= 0.35)
+/// so normal `finish()` would snap, proving abnormal cancellations force `0.0`.
+fn begin_active_space_drag(
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+    events: &mpsc::Receiver<super::super::button::ButtonRuntimeEvent>,
+    mouse: &EventDevice,
+) {
+    use super::super::button::ButtonRuntimeEvent;
+
+    PRESSES.with_borrow_mut(|presses| presses.phases.clear());
+    let mut frames = Vec::new();
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(mouse),
+            &[],
+            hooks,
+            dispatcher,
+            || None,
+            &mut |p, ph| frames.push((p, ph)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)),
+        Ok(ButtonRuntimeEvent::Started(_))
+    ));
+    PRESSES.with_borrow_mut(ButtonPresses::backdate_holds_for_test);
+    assert_eq!(
+        handle_moved_with(200, 0, hooks, dispatcher, &mut |p, ph| {
+            frames.push((p, ph));
+        }),
+        EventDisposition::PassThrough
+    );
+    assert_eq!(frames, vec![(0.5, LiveDragPhase::Began)]);
+}
+
+#[test]
+fn live_drag_capture_interrupted_emits_ended_at_zero() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = space_gesture_hooks();
+    begin_active_space_drag(&hooks, &dispatcher, &events, &mouse);
+
+    let mut frames = Vec::new();
+    handle_capture_interrupted_with(&dispatcher, |progress, phase| {
+        frames.push((progress, phase));
+    });
+    assert_eq!(frames, vec![(0.0, LiveDragPhase::Ended)]);
+    PRESSES.with_borrow_mut(|presses| presses.phases.clear());
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn live_drag_invalidated_source_emits_ended_at_zero() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = space_gesture_hooks();
+    begin_active_space_drag(&hooks, &dispatcher, &events, &mouse);
+
+    let other_mouse = EventDevice {
+        product_id: Some(0xb034),
+        ..m650_bluetooth()
+    };
+    let mut frames = Vec::new();
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(&other_mouse),
+            std::slice::from_ref(&mouse),
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |progress, phase| frames.push((progress, phase)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert_eq!(frames, vec![(0.0, LiveDragPhase::Ended)]);
+    PRESSES.with_borrow_mut(|presses| presses.phases.clear());
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn live_drag_stale_hold_replacement_emits_ended_at_zero() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = space_gesture_hooks();
+    begin_active_space_drag(&hooks, &dispatcher, &events, &mouse);
+
+    PRESSES.with_borrow_mut(|presses| presses.age_holds_for_test(HOLD_STALE_AFTER));
+    let mut frames = Vec::new();
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Forward,
+            true,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |progress, phase| frames.push((progress, phase)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert_eq!(frames, vec![(0.0, LiveDragPhase::Ended)]);
+    PRESSES.with_borrow_mut(|presses| presses.phases.clear());
+    assert!(owner.shutdown());
+}
+
+#[test]
+fn live_drag_same_button_repress_emits_ended_at_zero() {
+    let mouse = m650_bluetooth();
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = space_gesture_hooks();
+    begin_active_space_drag(&hooks, &dispatcher, &events, &mouse);
+
+    let mut frames = Vec::new();
+    assert_eq!(
+        handle_button_with(
+            ButtonId::Back,
+            true,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &dispatcher,
+            || None,
+            &mut |progress, phase| frames.push((progress, phase)),
+        ),
+        EventDisposition::Suppress
+    );
+    assert_eq!(frames, vec![(0.0, LiveDragPhase::Ended)]);
+    PRESSES.with_borrow_mut(|presses| presses.phases.clear());
+    assert!(owner.shutdown());
 }
