@@ -1921,6 +1921,24 @@ fn action_wheel_setup_view(
     (view, cx)
 }
 
+fn pick_actions_ring_in_picker(
+    view: &Entity<MouseModelView>,
+    cx: &mut VisualTestContext,
+    card_selector: &'static str,
+    item_selector: &'static str,
+) {
+    click_picker_control(cx, card_selector);
+    cx.update(|window, cx| {
+        view.read(cx)
+            .action_search
+            .focus_handle(cx)
+            .focus(window, cx);
+    });
+    cx.simulate_input("Actions Ring");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    click_picker_control(cx, item_selector);
+}
+
 #[gpui::test]
 fn action_wheel_setup_selector_persists_and_configures_multiple_buttons(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
@@ -1935,53 +1953,53 @@ fn action_wheel_setup_selector_persists_and_configures_multiple_buttons(cx: &mut
     );
 
     // 2. Open action picker and assign Button(Forward) to Action Wheel
-    click_picker_control(cx, "inspector-current-action");
-    view.read_with(cx, |view, _| assert!(picker_open(view)));
-    cx.update(|window, cx| {
-        view.read(cx)
-            .action_search
-            .focus_handle(cx)
-            .focus(window, cx);
-    });
-    cx.simulate_input("Actions Ring");
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    click_picker_control(cx, "inspector-action-ShowActionsRing(None)");
+    pick_actions_ring_in_picker(
+        &view,
+        cx,
+        "inspector-current-action",
+        "inspector-action-ShowActionsRing(None)",
+    );
     view.read_with(cx, |view, _| assert!(!picker_open(view)));
-
-    // Button(Forward) is now bound to Action::ShowActionsRing(None)
     assert_forward_binding(cx, &Action::ShowActionsRing(None));
 
     // 3. Setup dropdown is now exposed and initially shows "Default"
+    assert!(cx.debug_bounds("inspector-setup-dropdown").is_some());
     assert!(
-        cx.debug_bounds("inspector-setup-dropdown").is_some(),
-        "Assigning button to Action Wheel exposes the setup dropdown"
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_some()
     );
+    assert!(cx.debug_bounds("inspector-setup-selected-Gaming").is_none());
 
     // 4. Click the setup dropdown to open it, then select "Gaming" setup
     click_picker_control(cx, "inspector-setup-dropdown");
-    assert!(cx.debug_bounds("inspector-setup-item-Default").is_some());
-    assert!(cx.debug_bounds("inspector-setup-item-Gaming").is_some());
+    assert!(
+        cx.debug_bounds("inspector-setup-item-Default-checked")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("inspector-setup-item-Gaming-checked")
+            .is_none()
+    );
     click_picker_control(cx, "inspector-setup-item-Gaming");
 
     // Forward binding is now ShowActionsRing(Some("Gaming"))
     assert_forward_binding(cx, &Action::ShowActionsRing(Some("Gaming".to_string())));
+    assert!(cx.debug_bounds("inspector-setup-selected-Gaming").is_some());
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_none()
+    );
 
     // 5. Select Button(Back), and assign it to Action Wheel (Default setup)
     click_picker_control(cx, "label-card-Button(Back)");
     assert!(cx.debug_bounds("inspector-setup-dropdown").is_none());
+    pick_actions_ring_in_picker(
+        &view,
+        cx,
+        "inspector-current-action",
+        "inspector-action-ShowActionsRing(None)",
+    );
 
-    click_picker_control(cx, "inspector-current-action");
-    cx.update(|window, cx| {
-        view.read(cx)
-            .action_search
-            .focus_handle(cx)
-            .focus(window, cx);
-    });
-    cx.simulate_input("Actions Ring");
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    click_picker_control(cx, "inspector-action-ShowActionsRing(None)");
-
-    // Back is now ShowActionsRing(None), while Forward is still ShowActionsRing(Some("Gaming"))
     cx.update(|_, cx| {
         let bindings = AppState::try_read(cx).unwrap().button_bindings();
         assert_eq!(
@@ -1993,17 +2011,136 @@ fn action_wheel_setup_selector_persists_and_configures_multiple_buttons(cx: &mut
             Some(&Action::ShowActionsRing(None))
         );
     });
-
-    assert!(cx.debug_bounds("inspector-setup-dropdown").is_some());
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_some()
+    );
 
     // 6. Switch back to Button(Forward): verify inspector displays "Gaming" setup
     click_picker_control(cx, "label-card-Button(Forward)");
     assert!(cx.debug_bounds("inspector-setup-dropdown").is_some());
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Gaming").is_some(),
+        "Switching back to Button(Forward) renders Gaming as the selected setup"
+    );
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_none()
+    );
 
-    // 7. Selecting "Default" on Button(Forward) reverts binding to ShowActionsRing(None)
+    // 7. Open dropdown to verify "Gaming" is checked, then select "Default" to revert
     click_picker_control(cx, "inspector-setup-dropdown");
+    assert!(
+        cx.debug_bounds("inspector-setup-item-Gaming-checked")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("inspector-setup-item-Default-checked")
+            .is_none()
+    );
     click_picker_control(cx, "inspector-setup-item-Default");
     assert_forward_binding(cx, &Action::ShowActionsRing(None));
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_some()
+    );
+
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn action_wheel_setup_selector_works_for_double_click_hold_and_gesture(cx: &mut TestAppContext) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let (view, cx) = action_wheel_setup_view(cx);
+    cx.simulate_resize(size(px(1200.), px(4000.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 1. DoubleClick setup selector on Button(Forward)
+    click_picker_control(cx, "label-card-Button(Forward)");
+    assert!(
+        cx.debug_bounds("inspector-double-click-setup-dropdown")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("inspector-hold-setup-dropdown").is_none());
+
+    pick_actions_ring_in_picker(
+        &view,
+        cx,
+        "inspector-double-click-action",
+        "inspector-action-ShowActionsRing(None)",
+    );
+    assert!(
+        cx.debug_bounds("inspector-double-click-setup-dropdown")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("inspector-double-click-setup-selected-Default")
+            .is_some()
+    );
+    click_picker_control(cx, "inspector-double-click-setup-dropdown");
+    click_picker_control(cx, "inspector-double-click-setup-item-Gaming");
+    assert!(
+        cx.debug_bounds("inspector-double-click-setup-selected-Gaming")
+            .is_some()
+    );
+
+    // 2. Hold setup selector on Button(Forward)
+    pick_actions_ring_in_picker(
+        &view,
+        cx,
+        "inspector-hold-action",
+        "inspector-action-ShowActionsRing(None)",
+    );
+    assert!(cx.debug_bounds("inspector-hold-setup-dropdown").is_some());
+    click_picker_control(cx, "inspector-hold-setup-dropdown");
+    click_picker_control(cx, "inspector-hold-setup-item-Gaming");
+    assert!(
+        cx.debug_bounds("inspector-hold-setup-selected-Gaming")
+            .is_some()
+    );
+    cx.update(|_, cx| {
+        let (_click, double, _triple, hold) = AppState::try_read(cx)
+            .unwrap()
+            .button_triggers(ButtonId::Forward);
+        assert_eq!(double, Some(Action::ShowActionsRing(Some("Gaming".into()))));
+        assert_eq!(hold, Some(Action::ShowActionsRing(Some("Gaming".into()))));
+    });
+
+    // 3. Gesture inspector setup selector on Button(Back)
+    click_picker_control(cx, "label-card-Button(Back)");
+    click_picker_control(cx, "inspector-use-gestures");
+    click_picker_control(cx, "inspector-direction-Up");
+    assert!(cx.debug_bounds("inspector-setup-dropdown").is_none());
+
+    pick_actions_ring_in_picker(
+        &view,
+        cx,
+        "inspector-current-action",
+        "inspector-gesture-action-ShowActionsRing(None)",
+    );
+    assert!(cx.debug_bounds("inspector-setup-dropdown").is_some());
+    assert!(
+        cx.debug_bounds("inspector-setup-selected-Default")
+            .is_some()
+    );
+    click_picker_control(cx, "inspector-setup-dropdown");
+    assert!(
+        cx.debug_bounds("inspector-setup-item-Default-checked")
+            .is_some()
+    );
+    click_picker_control(cx, "inspector-setup-item-Gaming");
+    assert!(cx.debug_bounds("inspector-setup-selected-Gaming").is_some());
+    cx.update(|_, cx| {
+        let maps = AppState::try_read(cx).unwrap().current_gesture_maps();
+        assert_eq!(
+            maps.get(&ButtonId::Back)
+                .and_then(|map| map.get(&GestureDirection::Up)),
+            Some(&Action::ShowActionsRing(Some("Gaming".into())))
+        );
+    });
 
     drop(view);
     cx.update(|window, _| window.remove_window());

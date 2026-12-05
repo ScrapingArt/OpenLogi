@@ -220,9 +220,10 @@ impl AppState {
             let device = config.devices.entry(key.clone()).or_default();
             device.action_ring.create_setup(&trimmed)
         })?;
-        self.persist_and_reload("Create Actions Ring setup");
-        self.action_ring_editing_setups.insert(key.clone(), trimmed);
-        self.action_ring_editing_apps.remove(&key);
+        if self.persist_and_reload("Create Actions Ring setup") {
+            self.action_ring_editing_setups.insert(key.clone(), trimmed);
+            self.action_ring_editing_apps.remove(&key);
+        }
         Ok(events)
     }
 
@@ -248,16 +249,17 @@ impl AppState {
             device.rename_setup_references(old_trimmed, new_trimmed);
             Ok::<(), ActionRingSetupError>(())
         })?;
-        if self
-            .action_ring_editing_setups
-            .get(&key)
-            .is_some_and(|cur| cur == old_trimmed)
-        {
-            self.action_ring_editing_setups
-                .insert(key, new_trimmed.to_string());
+        if self.persist_and_reload("Rename Actions Ring setup") {
+            if self
+                .action_ring_editing_setups
+                .get(&key)
+                .is_some_and(|cur| cur == old_trimmed)
+            {
+                self.action_ring_editing_setups
+                    .insert(key, new_trimmed.to_string());
+            }
+            self.refresh_binding_projections();
         }
-        self.persist_and_reload("Rename Actions Ring setup");
-        self.refresh_binding_projections();
         Ok(events)
     }
 
@@ -280,9 +282,10 @@ impl AppState {
             let device = config.devices.entry(key.clone()).or_default();
             device.action_ring.duplicate_setup(source, &trimmed)
         })?;
-        self.persist_and_reload("Duplicate Actions Ring setup");
-        self.action_ring_editing_setups.insert(key.clone(), trimmed);
-        self.action_ring_editing_apps.remove(&key);
+        if self.persist_and_reload("Duplicate Actions Ring setup") {
+            self.action_ring_editing_setups.insert(key.clone(), trimmed);
+            self.action_ring_editing_apps.remove(&key);
+        }
         Ok(events)
     }
 
@@ -307,16 +310,17 @@ impl AppState {
             device.delete_setup_references(trimmed);
             Ok::<(), ActionRingSetupError>(())
         })?;
-        if self
-            .action_ring_editing_setups
-            .get(&key)
-            .is_some_and(|cur| cur == trimmed)
-        {
-            self.action_ring_editing_setups.remove(&key);
-            self.action_ring_editing_apps.remove(&key);
+        if self.persist_and_reload("Delete Actions Ring setup") {
+            if self
+                .action_ring_editing_setups
+                .get(&key)
+                .is_some_and(|cur| cur == trimmed)
+            {
+                self.action_ring_editing_setups.remove(&key);
+                self.action_ring_editing_apps.remove(&key);
+            }
+            self.refresh_binding_projections();
         }
-        self.persist_and_reload("Delete Actions Ring setup");
-        self.refresh_binding_projections();
         Ok(events)
     }
 

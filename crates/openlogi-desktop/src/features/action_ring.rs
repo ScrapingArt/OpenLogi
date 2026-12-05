@@ -433,12 +433,10 @@ fn setup_switcher_bar(
     active_setup: Option<&str>,
     pal: Palette,
 ) -> impl IntoElement {
-    let is_default_selected = active_setup.is_none() || active_setup == Some(DEFAULT_SETUP_NAME);
-    let selected_custom_setup = if is_default_selected {
-        None
-    } else {
-        active_setup.map(str::to_string)
-    };
+    let selected_custom_setup = active_setup
+        .filter(|name| *name != DEFAULT_SETUP_NAME && ring.setup(Some(name)).is_some())
+        .map(str::to_string);
+    let is_default_selected = selected_custom_setup.is_none();
 
     h_flex()
         .flex_shrink_0()
@@ -476,9 +474,14 @@ fn setup_switcher_bar(
                         AppState::apply(cx, |state| state.set_editing_action_ring_setup(None));
                     }),
                 )
-                .children(custom_setup_tabs(ring, active_setup, pal))
+                .children(custom_setup_tabs(
+                    ring,
+                    selected_custom_setup.as_deref(),
+                    pal,
+                ))
                 .child(
                     control_button("action-ring:add-setup")
+                        .debug_selector(|| "action-ring:add-setup".into())
                         .ghost()
                         .icon(IconName::Plus)
                         .tooltip(tr!("action_ring.new_setup"))
@@ -504,25 +507,32 @@ fn custom_setup_tabs(
         .map(move |name| {
             let selected = active.as_deref() == Some(&name);
             let setup_name = name.clone();
-            setup_tab(format!("action-ring:setup:{name}"), name, selected, pal).on_click(
-                move |_, _, cx| {
-                    AppState::apply(cx, |state| {
-                        state.set_editing_action_ring_setup(Some(setup_name.clone()))
-                    });
-                },
+            setup_tab(
+                format!("action-ring:setup:custom:{name}"),
+                name,
+                selected,
+                pal,
             )
+            .on_click(move |_, _, cx| {
+                AppState::apply(cx, |state| {
+                    state.set_editing_action_ring_setup(Some(setup_name.clone()))
+                });
+            })
         })
         .collect()
 }
 
 fn setup_tab(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     selected: bool,
     pal: Palette,
 ) -> BaseButton {
+    let id: SharedString = id.into();
+    let selector = id.clone();
     let label = label.into();
     BaseButton::new(id)
+        .debug_selector(move || selector.to_string())
         .role(Role::Tab)
         .selected(selected)
         .accessibility_label(label.clone())
@@ -545,6 +555,7 @@ fn setup_tab(
 
 fn setup_options_menu(setup_name: String) -> impl IntoElement {
     control_button("action-ring:setup-options")
+        .debug_selector(|| "action-ring:setup-options".into())
         .ghost()
         .label(tr!("action_ring.setup_options"))
         .icon(IconName::ChevronDown)
@@ -554,34 +565,46 @@ fn setup_options_menu(setup_name: String) -> impl IntoElement {
             let delete_name = setup_name.clone();
             menu.label(setup_name.clone())
                 .item(
-                    PopupMenuItem::new(tr!("action_ring.rename_setup_dialog")).on_click(
-                        move |_, window, cx| {
-                            let name = rename_name.clone();
-                            window.defer(cx, move |window, cx| {
-                                open_rename_setup_dialog(window, cx, &name);
-                            });
-                        },
-                    ),
+                    PopupMenuItem::element(|_, _| {
+                        div()
+                            .debug_selector(|| "action-ring:setup-options:rename".into())
+                            .w_full()
+                            .child(tr!("action_ring.rename_setup_dialog"))
+                    })
+                    .on_click(move |_, window, cx| {
+                        let name = rename_name.clone();
+                        window.defer(cx, move |window, cx| {
+                            open_rename_setup_dialog(window, cx, &name);
+                        });
+                    }),
                 )
                 .item(
-                    PopupMenuItem::new(tr!("action_ring.duplicate_setup_dialog")).on_click(
-                        move |_, window, cx| {
-                            let name = dup_name.clone();
-                            window.defer(cx, move |window, cx| {
-                                open_duplicate_setup_dialog(window, cx, Some(&name));
-                            });
-                        },
-                    ),
+                    PopupMenuItem::element(|_, _| {
+                        div()
+                            .debug_selector(|| "action-ring:setup-options:duplicate".into())
+                            .w_full()
+                            .child(tr!("action_ring.duplicate_setup_dialog"))
+                    })
+                    .on_click(move |_, window, cx| {
+                        let name = dup_name.clone();
+                        window.defer(cx, move |window, cx| {
+                            open_duplicate_setup_dialog(window, cx, Some(&name));
+                        });
+                    }),
                 )
                 .item(
-                    PopupMenuItem::new(tr!("action_ring.delete_setup_dialog")).on_click(
-                        move |_, window, cx| {
-                            let name = delete_name.clone();
-                            window.defer(cx, move |window, cx| {
-                                open_delete_setup_dialog(window, cx, &name);
-                            });
-                        },
-                    ),
+                    PopupMenuItem::element(|_, _| {
+                        div()
+                            .debug_selector(|| "action-ring:setup-options:delete".into())
+                            .w_full()
+                            .child(tr!("action_ring.delete_setup_dialog"))
+                    })
+                    .on_click(move |_, window, cx| {
+                        let name = delete_name.clone();
+                        window.defer(cx, move |window, cx| {
+                            open_delete_setup_dialog(window, cx, &name);
+                        });
+                    }),
                 )
         })
 }
@@ -638,8 +661,12 @@ fn open_setup_name_dialog(
         let error_caption = if tried.get() {
             match check {
                 SetupNameCheck::Valid => None,
-                SetupNameCheck::Empty => Some(tr!("action_ring.setup_name_cannot_be_empty")),
-                SetupNameCheck::AlreadyExists => Some(tr!("action_ring.setup_name_already_exists")),
+                SetupNameCheck::Empty => {
+                    Some(("empty", tr!("action_ring.setup_name_cannot_be_empty")))
+                }
+                SetupNameCheck::AlreadyExists => {
+                    Some(("exists", tr!("action_ring.setup_name_already_exists")))
+                }
             }
         } else {
             None
@@ -649,9 +676,10 @@ fn open_setup_name_dialog(
             .title(title.clone())
             .child(v_flex().gap_2().child(control_input(&input)).when_some(
                 error_caption,
-                |flex, caption| {
+                |flex, (kind, caption)| {
                     flex.child(
                         div()
+                            .debug_selector(move || format!("action-ring:setup-name-error:{kind}"))
                             .text_caption()
                             .text_color(pal.text_muted)
                             .child(caption),

@@ -385,3 +385,91 @@ fn trigger_binding_setup_selection_across_single_multiclick_and_gesture() {
         Action::ShowActionsRing(Some("Gaming".into()))
     );
 }
+
+#[test]
+fn failed_setup_create_or_duplicate_preserves_config_and_editor_scope() {
+    let mut config = Config::ephemeral();
+    let device = config.devices.entry(KNOWN_MOUSE_KEY.into()).or_default();
+    device.action_ring.create_setup("Existing").unwrap();
+    let resolver = AssetResolver::new();
+    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
+        persistence: ConfigPersistence::ReadOnly("read-only".into()),
+        ..Sources::in_memory(config, &resolver, commands)
+    });
+    let _ = state.set_editing_action_ring_setup(Some("Existing".into()));
+    let _ = state.set_editing_action_ring_app(Some("com.apple.Safari".into()));
+
+    let _ = state.create_action_ring_setup("Gaming").unwrap();
+    assert!(!state.current_action_ring().setups.contains_key("Gaming"));
+    assert_eq!(state.editing_action_ring_setup(), Some("Existing"));
+    assert_eq!(state.editing_action_ring_app(), Some("com.apple.Safari"));
+    assert_eq!(state.config_issue(), Some("read-only"));
+    assert!(
+        receiver.try_recv().is_err(),
+        "failed saves must not reload the agent"
+    );
+
+    let _ = state
+        .duplicate_action_ring_setup(Some("Existing"), "Clone")
+        .unwrap();
+    assert!(!state.current_action_ring().setups.contains_key("Clone"));
+    assert_eq!(state.editing_action_ring_setup(), Some("Existing"));
+    assert_eq!(state.editing_action_ring_app(), Some("com.apple.Safari"));
+    assert_eq!(state.config_issue(), Some("read-only"));
+    assert!(
+        receiver.try_recv().is_err(),
+        "failed saves must not reload the agent"
+    );
+}
+
+#[test]
+fn failed_setup_rename_or_delete_preserves_config_bindings_and_editor_scope() {
+    let mut config = Config::ephemeral();
+    let device = config.devices.entry(KNOWN_MOUSE_KEY.into()).or_default();
+    device.action_ring.create_setup("Gaming").unwrap();
+    config.set_binding(
+        KNOWN_MOUSE_KEY,
+        ButtonId::Forward,
+        Binding::Single(Action::ShowActionsRing(Some("Gaming".into()))),
+    );
+    let resolver = AssetResolver::new();
+    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
+        persistence: ConfigPersistence::ReadOnly("read-only".into()),
+        ..Sources::in_memory(config, &resolver, commands)
+    });
+    let _ = state.set_editing_action_ring_setup(Some("Gaming".into()));
+    let _ = state.set_editing_action_ring_app(Some("com.apple.Safari".into()));
+
+    let _ = state.rename_action_ring_setup("Gaming", "Esports").unwrap();
+    assert!(state.current_action_ring().setups.contains_key("Gaming"));
+    assert!(!state.current_action_ring().setups.contains_key("Esports"));
+    assert_eq!(state.editing_action_ring_setup(), Some("Gaming"));
+    assert_eq!(state.editing_action_ring_app(), Some("com.apple.Safari"));
+    assert_eq!(
+        state.button_bindings()[&ButtonId::Forward],
+        Action::ShowActionsRing(Some("Gaming".into()))
+    );
+    assert_eq!(state.config_issue(), Some("read-only"));
+    assert!(
+        receiver.try_recv().is_err(),
+        "failed saves must not reload the agent"
+    );
+
+    let _ = state.delete_action_ring_setup("Gaming").unwrap();
+    assert!(state.current_action_ring().setups.contains_key("Gaming"));
+    assert_eq!(state.editing_action_ring_setup(), Some("Gaming"));
+    assert_eq!(state.editing_action_ring_app(), Some("com.apple.Safari"));
+    assert_eq!(
+        state.button_bindings()[&ButtonId::Forward],
+        Action::ShowActionsRing(Some("Gaming".into()))
+    );
+    assert_eq!(state.config_issue(), Some("read-only"));
+    assert!(
+        receiver.try_recv().is_err(),
+        "failed saves must not reload the agent"
+    );
+}

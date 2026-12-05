@@ -414,6 +414,7 @@ fn button_inspector(
             panel
                 .child(
                     control_button("inspector-use-gestures")
+                        .debug_selector(|| "inspector-use-gestures".into())
                         .w_full()
                         .icon(Icon::empty().path(GESTURE_BUTTON_ICON))
                         .label(tr!("actions.use_gestures"))
@@ -1760,6 +1761,7 @@ fn setup_selector_row(
     let active_name = current_setup.unwrap_or(DEFAULT_SETUP_NAME);
     let trigger_id = format!("{id}-dropdown");
     let row_id = format!("{id}-row");
+    let selected_id = format!("{id}-selected-{active_name}");
     let setups = setups.to_vec();
     let current_setup = current_setup.map(str::to_string);
 
@@ -1777,6 +1779,7 @@ fn setup_selector_row(
         .bg(pal.control)
         .child(
             h_flex()
+                .debug_selector(move || selected_id.clone())
                 .items_center()
                 .gap_2()
                 .child(
@@ -1822,13 +1825,22 @@ fn setup_selector_row(
                                     let name_display = name_display.clone();
                                     let item_selector = item_selector.clone();
                                     move |_, _| {
-                                        div()
+                                        h_flex()
                                             .debug_selector({
                                                 let item_selector = item_selector.clone();
                                                 move || item_selector.clone()
                                             })
                                             .w_full()
+                                            .items_center()
+                                            .justify_between()
                                             .child(name_display.clone())
+                                            .when(is_selected, |row| {
+                                                let checked_selector =
+                                                    format!("{item_selector}-checked");
+                                                row.child(div().debug_selector(move || {
+                                                    checked_selector.clone()
+                                                }))
+                                            })
                                     }
                                 })
                                 .checked(is_selected)
