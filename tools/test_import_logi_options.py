@@ -288,6 +288,34 @@ class ExtractTests(unittest.TestCase):
             {"mode": "ratchet", "auto_disengage": 12, "tunable_torque": 0},
         )
 
+    def test_smartshift_sensitivity_100_clamps_to_minimum_auto_disengage(self) -> None:
+        devices, _ = importer.extract_devices(
+            settings([
+                assignment(
+                    "mouse_scroll_wheel_settings",
+                    wheel_card(True, {"isEnabled": True, "mode": "RATCHET", "sensitivity": 100}),
+                )
+            ])
+        )
+        self.assertEqual(
+            devices[0].smartshift,
+            {"mode": "ratchet", "auto_disengage": 8, "tunable_torque": 0},
+        )
+
+    def test_smartshift_none_sensitivity_defaults_to_83(self) -> None:
+        devices, _ = importer.extract_devices(
+            settings([
+                assignment(
+                    "mouse_scroll_wheel_settings",
+                    wheel_card(True, {"isEnabled": True, "mode": "FREE", "sensitivity": None}),
+                )
+            ])
+        )
+        self.assertEqual(
+            devices[0].smartshift,
+            {"mode": "free", "auto_disengage": 12, "tunable_torque": 0},
+        )
+
     def test_only_the_default_profile_is_read_and_the_rest_reported(self) -> None:
         data = settings([assignment("c82", quick_launch("LAUNCHPAD"))], extra_profiles=2)
         _, skipped = importer.extract_devices(data)

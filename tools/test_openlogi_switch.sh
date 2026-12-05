@@ -248,4 +248,69 @@ rollback_log=$(cat "$MOCK_LOG")
 assert_contains "$rollback_log" 'codesign --force --sign - -r=designated => identifier "org.openlogi.agent"' "rollback re-signs OpenLogi-Agent.app"
 assert_contains "$rollback_log" "open -g ${APPS_DIR}/OpenLogi-Agent.app" "rollback relaunches agent"
 
+# 8. [app_settings] followed directly by [[flow.peers]] array-of-tables header
+cat >"$CONFIG_PATH" <<'EOF'
+schema_version = 12
+
+[app_settings]
+smooth_scroll = true
+
+[[flow.peers]]
+name = "desk-linux"
+public_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+EOF
+
+run_switch engine options-plus >/dev/null
+status=$(run_switch engine status)
+assert_eq "$status" "options_plus" "engine status when [app_settings] precedes [[flow.peers]]"
+python3 - "$CONFIG_PATH" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    data = tomllib.load(fh)
+assert data["app_settings"]["smooth_scroll"] is True
+assert data["app_settings"]["scroll_engine_mode"] == "options_plus"
+assert len(data["flow"]["peers"]) == 1
+assert data["flow"]["peers"][0]["name"] == "desk-linux"
+PY
+
+# 9. [app_settings] at EOF without a trailing newline
+printf 'schema_version = 12\n\n[app_settings]\nsmooth_scroll = true' >"$CONFIG_PATH"
+run_switch engine options-plus >/dev/null
+status=$(run_switch engine status)
+assert_eq "$status" "options_plus" "engine status when [app_settings] final line lacks trailing newline"
+python3 - "$CONFIG_PATH" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    data = tomllib.load(fh)
+assert data["app_settings"]["smooth_scroll"] is True
+assert data["app_settings"]["scroll_engine_mode"] == "options_plus"
+PY
+
+printf 'schema_version = 12\n\n[app_settings]' >"$CONFIG_PATH"
+run_switch engine options-plus >/dev/null
+status=$(run_switch engine status)
+assert_eq "$status" "options_plus" "engine status when empty [app_settings] header lacks trailing newline"
+
+# 10. reload_running_agent falls back to APPS_DIR/OpenLogi.app/Contents/MacOS/openlogi
+mkdir -p "${APPS_DIR}/OpenLogi.app/Contents/MacOS"
+cat >"${APPS_DIR}/OpenLogi.app/Contents/MacOS/openlogi" <<'EOF'
+#!/usr/bin/env bash
+printf 'bundled-openlogi %s\n' "$*" >>"$MOCK_LOG"
+EOF
+chmod +x "${APPS_DIR}/OpenLogi.app/Contents/MacOS/openlogi"
+
+no_cli_path=""
+IFS=':' read -r -a path_parts <<<"$ORIGINAL_PATH"
+for dir in "${path_parts[@]}"; do
+  [ -n "$dir" ] || continue
+  if [ -x "${dir}/openlogi" ]; then
+    continue
+  fi
+  no_cli_path="${no_cli_path:+${no_cli_path}:}${dir}"
+done
+
+: >"$MOCK_LOG"
+PATH="$no_cli_path" run_switch engine upstream >/dev/null
+assert_contains "$(cat "$MOCK_LOG")" "bundled-openlogi api reload" "reload falls back to bundled OpenLogi.app CLI"
+
 printf 'PASS: openlogi-switch.sh tests\n'

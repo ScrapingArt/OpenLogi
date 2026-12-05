@@ -248,9 +248,12 @@ def extract_devices(data: dict) -> Tuple[List[Device], List[str]]:
             device.smooth_wheel = settings.get("isSmooth") is True
             sw = settings.get("smartshift") or {}
             if sw.get("isEnabled") is True:
+                raw_sensitivity = sw.get("sensitivity")
+                if raw_sensitivity is None:
+                    raw_sensitivity = 83
                 device.smartshift = {
                     "mode": "ratchet" if sw.get("mode") == "RATCHET" else "free",
-                    "auto_disengage": sensitivity_percent_to_raw(sw.get("sensitivity", 83)),
+                    "auto_disengage": max(8, sensitivity_percent_to_raw(raw_sensitivity)),
                     "tunable_torque": 0,
                 }
         elif suffix == "c195" and card.get("attribute") == "ONE_OF":

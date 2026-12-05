@@ -145,7 +145,7 @@ with open(src_path, "r", encoding="utf-8") as fh:
     original = fh.read()
 
 lines = original.splitlines(keepends=True)
-section_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+section_re = re.compile(r"^\s*(?:\[\[([^\[\]]+)\]\]|\[([^\[\]]+)\])\s*(?:#.*)?$")
 key_re = re.compile(r"^(\s*)scroll_engine_mode\s*=.*?(\s*(?:#.*)?)$")
 
 app_start = None
@@ -156,10 +156,11 @@ for idx, line in enumerate(lines):
     m = section_re.match(line.rstrip("\r\n"))
     if not m:
         continue
-    name = m.group(1).strip()
+    is_array_table = m.group(1) is not None
+    name = (m.group(1) or m.group(2)).strip()
     if first_table is None:
         first_table = idx
-    if app_start is None and name == "app_settings":
+    if app_start is None and not is_array_table and name == "app_settings":
         app_start = idx
     elif app_start is not None:
         app_end = idx
@@ -180,6 +181,8 @@ if app_start is not None:
         insert_at = app_end
         while insert_at > app_start + 1 and lines[insert_at - 1].strip() == "":
             insert_at -= 1
+        if not lines[insert_at - 1].endswith("\n"):
+            lines[insert_at - 1] += "\n"
         lines.insert(insert_at, new_assignment)
 else:
     block = ["[app_settings]\n", new_assignment]
@@ -190,6 +193,8 @@ else:
         block.append("\n")
         lines[insert_at:insert_at] = block
     else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
         if lines and lines[-1].strip() != "":
             block.insert(0, "\n")
         lines.extend(block)
@@ -226,8 +231,14 @@ reload_running_agent() {
     log "[dry-run] would run: openlogi api reload"
     return 0
   fi
+  local cli=""
   if command -v openlogi >/dev/null 2>&1; then
-    openlogi api reload >/dev/null 2>&1 ||
+    cli="openlogi"
+  elif [ -x "${APPS_DIR}/OpenLogi.app/Contents/MacOS/openlogi" ]; then
+    cli="${APPS_DIR}/OpenLogi.app/Contents/MacOS/openlogi"
+  fi
+  if [ -n "$cli" ]; then
+    "$cli" api reload >/dev/null 2>&1 ||
       printf 'warning: openlogi api reload failed (agent may not be running)\n' >&2
   fi
 }
