@@ -1091,7 +1091,7 @@ fn bolt_route(slot: u8) -> openlogi_hid::DeviceRoute {
 /// Ring, with its capture session having diverted Middle.
 fn mx_master_3s_diverting_middle() -> HookMaps {
     let mut maps = HookMaps {
-        bindings: BTreeMap::from([(ButtonId::MiddleClick, Action::ShowActionsRing.into())]),
+        bindings: BTreeMap::from([(ButtonId::MiddleClick, Action::ShowActionsRing(None).into())]),
         selected_device: Some("mx-master-3s".into()),
         selected_route: Some(bolt_route(2)),
         ..HookMaps::default()
@@ -1176,7 +1176,7 @@ fn an_unattributed_press_keeps_the_selected_binding_while_that_device_has_not_di
     else {
         panic!("started");
     };
-    assert_eq!(press.start_action(), Some(&Action::ShowActionsRing));
+    assert_eq!(press.start_action(), Some(&Action::ShowActionsRing(None)));
     hooks.write().expect("maps").selected_route = Some(bolt_route(2));
     assert_eq!(
         handle_button(
@@ -1735,7 +1735,7 @@ async fn hook_gesture_click_with_explicit_none_double_click_fires_immediately() 
         gestures: BTreeMap::from([(
             ButtonId::Back,
             BTreeMap::from([
-                (GestureDirection::Click, Action::ShowActionsRing),
+                (GestureDirection::Click, Action::ShowActionsRing(None)),
                 (GestureDirection::DoubleClick, Action::None),
             ]),
         )]),
@@ -1760,7 +1760,7 @@ async fn hook_gesture_click_with_explicit_none_double_click_fires_immediately() 
     }
     assert_eq!(
         triggered_actions,
-        vec![Action::ShowActionsRing, Action::ShowActionsRing]
+        vec![Action::ShowActionsRing(None), Action::ShowActionsRing(None)]
     );
 
     PRESSES.with_borrow_mut(ButtonPresses::clear_for_test);
@@ -1791,7 +1791,7 @@ async fn hook_gesture_double_click_debounces_custom_window_and_prunes_expired_pe
         gestures: BTreeMap::from([(
             ButtonId::Back,
             BTreeMap::from([
-                (GestureDirection::Click, Action::ShowActionsRing),
+                (GestureDirection::Click, Action::ShowActionsRing(None)),
                 (GestureDirection::DoubleClick, Action::Copy),
             ]),
         )]),

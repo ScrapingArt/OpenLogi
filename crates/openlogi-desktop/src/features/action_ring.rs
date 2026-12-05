@@ -3,33 +3,40 @@
 mod action_icons;
 mod editor;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::ui::theme::FocusRingStyle as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rgb, svg,
+    ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb, svg,
 };
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
-    Icon, IconName, Selectable as _,
-    button::{Button, ButtonGroup},
+    Icon, IconName, Selectable as _, WindowExt as _,
+    button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
+    dialog::DialogButtonProps,
     h_flex,
     input::InputState,
+    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
     v_flex,
 };
 use openlogi_core::binding::{
-    ActionRingConfig, ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSize,
-    ActionRingSlot,
+    ActionRingConfig, ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSetupError,
+    ActionRingSize, ActionRingSlot, DEFAULT_SETUP_NAME,
 };
 use openlogi_ui::action_icons::RING_CANCEL_ICON;
 
 use self::action_icons::action_icon_path;
 use self::editor::{PowerUserInputs, action_library};
 use crate::features::keyboard::editors::{PowerUserKind, text_editor_placeholder};
-use crate::state::{AppState, StateEvent};
+use crate::state::{AppState, StateEvent, StateEvents};
 use crate::ui::action::localized_action_label;
-use crate::ui::components::{Toggle, stacked_row, toggle_row};
+use crate::ui::components::{
+    Toggle, control_button, control_input, save_cancel_footer, stacked_row, toggle_row,
+};
 use crate::ui::theme::{self, Palette, PressableStyle as _, SelectableStyle as _, Typography as _};
 
 /// Stateful Actions Ring editor. Ring configuration itself lives in
@@ -105,6 +112,8 @@ impl Render for ActionRingPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = theme::palette(cx);
         let (ring, layout) = action_ring_editor_state(cx);
+        let active_setup = AppState::try_read(cx)
+            .and_then(|state| state.editing_action_ring_setup().map(str::to_string));
         let haptics_supported = current_device_supports_haptics(cx);
         let application_input = editor_input(
             &mut self.application_input,
@@ -141,6 +150,7 @@ impl Render for ActionRingPanel {
                             .child(tr!("action_ring.action_ring_description")),
                     ),
             )
+            .child(setup_switcher_bar(&ring, active_setup.as_deref(), pal))
             .child(
                 // The editor wraps below the ring when the window is too narrow
                 // for both, rather than clipping them. The ring's own switches
@@ -416,6 +426,327 @@ fn entry_caption(entry: &ActionRingEntry) -> SharedString {
         || localized_action_label(entry.action()),
         |label| SharedString::from(label.to_owned()),
     )
+}
+
+fn setup_switcher_bar(
+    ring: &ActionRingConfig,
+    active_setup: Option<&str>,
+    pal: Palette,
+) -> impl IntoElement {
+    let is_default_selected = active_setup.is_none() || active_setup == Some(DEFAULT_SETUP_NAME);
+    let selected_custom_setup = if is_default_selected {
+        None
+    } else {
+        active_setup.map(str::to_string)
+    };
+
+    h_flex()
+        .flex_shrink_0()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .border_b_1()
+        .border_color(pal.border)
+        .bg(pal.panel)
+        .px_4()
+        .py_2()
+        .child(
+            div()
+                .flex_none()
+                .text_body()
+                .text_color(pal.text_muted)
+                .child(tr!("action_ring.setups")),
+        )
+        .child(
+            h_flex()
+                .id("action-ring:setups-scroll")
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .overflow_x_scroll()
+                .child(
+                    setup_tab(
+                        "action-ring:setup:default",
+                        tr!("common.default"),
+                        is_default_selected,
+                        pal,
+                    )
+                    .on_click(|_, _, cx| {
+                        AppState::apply(cx, |state| state.set_editing_action_ring_setup(None));
+                    }),
+                )
+                .children(custom_setup_tabs(ring, active_setup, pal))
+                .child(
+                    control_button("action-ring:add-setup")
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .tooltip(tr!("action_ring.new_setup"))
+                        .on_click(|_, window, cx| {
+                            open_new_setup_dialog(window, cx);
+                        }),
+                ),
+        )
+        .when_some(selected_custom_setup, |row, setup_name| {
+            row.child(setup_options_menu(setup_name))
+        })
+}
+
+fn custom_setup_tabs(
+    ring: &ActionRingConfig,
+    active_setup: Option<&str>,
+    pal: Palette,
+) -> Vec<BaseButton> {
+    let active = active_setup.map(str::to_string);
+    ring.setups
+        .keys()
+        .cloned()
+        .map(move |name| {
+            let selected = active.as_deref() == Some(&name);
+            let setup_name = name.clone();
+            setup_tab(format!("action-ring:setup:{name}"), name, selected, pal).on_click(
+                move |_, _, cx| {
+                    AppState::apply(cx, |state| {
+                        state.set_editing_action_ring_setup(Some(setup_name.clone()))
+                    });
+                },
+            )
+        })
+        .collect()
+}
+
+fn setup_tab(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    pal: Palette,
+) -> BaseButton {
+    let label = label.into();
+    BaseButton::new(id)
+        .role(Role::Tab)
+        .selected(selected)
+        .accessibility_label(label.clone())
+        .aria_selected(selected)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .h(px(theme::CONTROL_H))
+        .px_2p5()
+        .rounded(pal.control_radius)
+        .cursor_pointer()
+        .text_body()
+        .text_color(pal.text_primary)
+        .selected_fill(selected)
+        .pressable_fill(selected, pal)
+        .focus_visible(move |tab| tab.focus_ring(pal))
+        .child(label)
+}
+
+fn setup_options_menu(setup_name: String) -> impl IntoElement {
+    control_button("action-ring:setup-options")
+        .ghost()
+        .label(tr!("action_ring.setup_options"))
+        .icon(IconName::ChevronDown)
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+            let rename_name = setup_name.clone();
+            let dup_name = setup_name.clone();
+            let delete_name = setup_name.clone();
+            menu.label(setup_name.clone())
+                .item(
+                    PopupMenuItem::new(tr!("action_ring.rename_setup_dialog")).on_click(
+                        move |_, window, cx| {
+                            let name = rename_name.clone();
+                            window.defer(cx, move |window, cx| {
+                                open_rename_setup_dialog(window, cx, &name);
+                            });
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(tr!("action_ring.duplicate_setup_dialog")).on_click(
+                        move |_, window, cx| {
+                            let name = dup_name.clone();
+                            window.defer(cx, move |window, cx| {
+                                open_duplicate_setup_dialog(window, cx, Some(&name));
+                            });
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(tr!("action_ring.delete_setup_dialog")).on_click(
+                        move |_, window, cx| {
+                            let name = delete_name.clone();
+                            window.defer(cx, move |window, cx| {
+                                open_delete_setup_dialog(window, cx, &name);
+                            });
+                        },
+                    ),
+                )
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupNameCheck {
+    Valid,
+    Empty,
+    AlreadyExists,
+}
+
+fn check_setup_name(
+    ring: &ActionRingConfig,
+    name: &str,
+    current_name: Option<&str>,
+) -> SetupNameCheck {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        SetupNameCheck::Empty
+    } else if current_name == Some(trimmed) {
+        SetupNameCheck::Valid
+    } else if trimmed == DEFAULT_SETUP_NAME || ring.setups.contains_key(trimmed) {
+        SetupNameCheck::AlreadyExists
+    } else {
+        SetupNameCheck::Valid
+    }
+}
+
+fn open_setup_name_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: SharedString,
+    initial_value: Option<String>,
+    current_name: Option<String>,
+    on_commit: impl Fn(&mut AppState, &str) -> Result<StateEvents, ActionRingSetupError> + 'static,
+) {
+    let input = cx.new(|cx| {
+        let mut input = InputState::new(window, cx).placeholder(tr!("action_ring.setup_name"));
+        if let Some(value) = initial_value {
+            input.set_value(value, window, cx);
+        }
+        input
+    });
+    let tried = Rc::new(Cell::new(false));
+    let on_commit = Rc::new(on_commit);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let pal = theme::palette(cx);
+        let ring = AppState::try_read(cx)
+            .map(AppState::current_action_ring)
+            .unwrap_or_default();
+        let name = input.read(cx).value();
+        let check = check_setup_name(&ring, &name, current_name.as_deref());
+        let error_caption = if tried.get() {
+            match check {
+                SetupNameCheck::Valid => None,
+                SetupNameCheck::Empty => Some(tr!("action_ring.setup_name_cannot_be_empty")),
+                SetupNameCheck::AlreadyExists => Some(tr!("action_ring.setup_name_already_exists")),
+            }
+        } else {
+            None
+        };
+        dialog
+            .w(px(400.))
+            .title(title.clone())
+            .child(v_flex().gap_2().child(control_input(&input)).when_some(
+                error_caption,
+                |flex, caption| {
+                    flex.child(
+                        div()
+                            .text_caption()
+                            .text_color(pal.text_muted)
+                            .child(caption),
+                    )
+                },
+            ))
+            .footer(save_cancel_footer())
+            .on_ok({
+                let input = input.clone();
+                let current_name = current_name.clone();
+                let tried = tried.clone();
+                let on_commit = on_commit.clone();
+                move |_, window, cx| {
+                    let ring = AppState::try_read(cx)
+                        .map(AppState::current_action_ring)
+                        .unwrap_or_default();
+                    let name = input.read(cx).value();
+                    if check_setup_name(&ring, &name, current_name.as_deref())
+                        != SetupNameCheck::Valid
+                    {
+                        tried.set(true);
+                        window.refresh();
+                        return false;
+                    }
+                    let trimmed = name.trim().to_string();
+                    let on_commit = on_commit.clone();
+                    AppState::apply(cx, move |state| {
+                        on_commit(state, &trimmed).unwrap_or_default()
+                    });
+                    true
+                }
+            })
+    });
+}
+
+fn open_new_setup_dialog(window: &mut Window, cx: &mut App) {
+    open_setup_name_dialog(
+        window,
+        cx,
+        tr!("action_ring.new_setup"),
+        None,
+        None,
+        AppState::create_action_ring_setup,
+    );
+}
+
+fn open_rename_setup_dialog(window: &mut Window, cx: &mut App, old_name: &str) {
+    let old = old_name.to_string();
+    let old_for_commit = old.clone();
+    open_setup_name_dialog(
+        window,
+        cx,
+        tr!("action_ring.rename_setup"),
+        Some(old.clone()),
+        Some(old),
+        move |state, trimmed| state.rename_action_ring_setup(&old_for_commit, trimmed),
+    );
+}
+
+fn open_duplicate_setup_dialog(window: &mut Window, cx: &mut App, source: Option<&str>) {
+    let source = source.map(str::to_string);
+    let initial = source.as_ref().map(|src| format!("{src} Copy"));
+    open_setup_name_dialog(
+        window,
+        cx,
+        tr!("action_ring.duplicate_setup"),
+        initial,
+        None,
+        move |state, trimmed| state.duplicate_action_ring_setup(source.as_deref(), trimmed),
+    );
+}
+
+fn open_delete_setup_dialog(window: &mut Window, cx: &mut App, name: &str) {
+    let name = name.to_string();
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let name_for_ok = name.clone();
+        alert
+            .title(tr!("action_ring.delete_setup_question", name => name.clone()))
+            .description(tr!("action_ring.delete_setup_description"))
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(tr!("action_ring.delete_setup"))
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text(tr!("common.cancel"))
+                    .show_cancel(true),
+            )
+            .on_ok(move |_event, _window, cx| {
+                AppState::apply(cx, |state| {
+                    state
+                        .delete_action_ring_setup(&name_for_ok)
+                        .unwrap_or_default()
+                });
+                true
+            })
+    });
 }
 
 #[cfg(test)]

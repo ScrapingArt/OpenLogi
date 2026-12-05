@@ -515,6 +515,11 @@ fn hold_modifier_bits() {
 #[test]
 fn easy_switch_channel_actions() {
     use openlogi_core::binding::Action;
+    assert_wire(&Action::ShowActionsRing(None), "3200");
+    assert_wire(
+        &Action::ShowActionsRing(Some("Gaming".into())),
+        "32010647616d696e67",
+    );
     assert_wire(&Action::EasySwitchChannel1, "3e");
     assert_wire(&Action::EasySwitchChannel2, "3f");
     assert_wire(&Action::EasySwitchChannel3, "40");

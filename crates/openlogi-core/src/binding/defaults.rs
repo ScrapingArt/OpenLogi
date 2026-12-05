@@ -75,7 +75,7 @@ pub fn default_binding(button: ButtonId) -> Action {
         ButtonId::ThumbwheelScrollUp => Action::HorizontalScrollLeft,
         ButtonId::ThumbwheelScrollDown => Action::HorizontalScrollRight,
         ButtonId::GestureButton => Action::MissionControl,
-        ButtonId::HapticPanel => Action::ShowActionsRing,
+        ButtonId::HapticPanel => Action::ShowActionsRing(None),
         // A G-series button's stock function differs per model, so the
         // model's `GamingLayout` names it (see [`default_binding_on`]).
         #[expect(

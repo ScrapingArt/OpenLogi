@@ -383,18 +383,7 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     fold_if_empty!(gshift_bindings);
     fold_if_empty!(button_debounce);
 
-    // `ActionRingConfig` has its own notion of "unset". Two configured rings
-    // cannot be merged — the slots are positional — so the canonical one wins
-    // and the displaced one is logged, as elsewhere.
-    if device.action_ring.is_default() {
-        device.action_ring = legacy.action_ring.clone();
-    } else if !legacy.action_ring.is_default() && device.action_ring != legacy.action_ring {
-        tracing::warn!(
-            %route_key,
-            field = "action_ring",
-            "ring differs between merged entries; keeping the canonical one"
-        );
-    }
+    fold_action_ring(&mut device.action_ring, &mut legacy.action_ring, route_key);
 
     // `enabled` defaults to `true` and is only ever persisted when `false`,
     // so a legacy `false` is a deliberate "leave this device alone" choice
@@ -434,6 +423,45 @@ fn fold_maps(device: &mut DeviceConfig, legacy: &mut DeviceConfig, route_key: &s
     fold_map_field!(per_app_bindings);
     fold_map_field!(camera_profiles);
     fold_map_field!(g_key_profile_names);
+}
+
+/// Fold [`DeviceConfig::action_ring`] and its named setups, split out to keep
+/// [`fold`] inside the workspace's line budget.
+fn fold_action_ring(
+    canonical: &mut crate::binding::ActionRingConfig,
+    legacy: &mut crate::binding::ActionRingConfig,
+    route_key: &str,
+) {
+    if canonical.is_default() {
+        *canonical = legacy.clone();
+    } else if !legacy.is_default() && canonical != legacy {
+        for (name, setup) in std::mem::take(&mut legacy.setups) {
+            if let Some(existing) = canonical.setups.get(&name) {
+                if *existing != setup {
+                    tracing::warn!(
+                        %route_key,
+                        field = "action_ring.setups",
+                        key = %name,
+                        "setup differs between merged entries; keeping the canonical one"
+                    );
+                }
+            } else {
+                canonical.setups.insert(name, setup);
+            }
+        }
+        if canonical.default != legacy.default
+            || canonical.per_app != legacy.per_app
+            || canonical.enabled != legacy.enabled
+            || canonical.haptics != legacy.haptics
+            || canonical.size != legacy.size
+        {
+            tracing::warn!(
+                %route_key,
+                field = "action_ring",
+                "ring differs between merged entries; keeping the canonical one"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1060,6 +1088,53 @@ mod tests {
         assert!(
             !config.devices["unit:6be9d300"].enabled,
             "the legacy opt-out survives adoption"
+        );
+    }
+
+    #[test]
+    fn action_ring_setups_fold_from_legacy_entry() {
+        use crate::binding::{ActionRingSlot, RingAction};
+
+        let mut config = Config::default();
+        let mut canonical_dev = DeviceConfig::default();
+        canonical_dev.action_ring.default.set_action(
+            ActionRingSlot::Top,
+            Some(RingAction::new(Action::Copy).expect("valid")),
+        );
+
+        let mut legacy_dev = DeviceConfig::default();
+        legacy_dev
+            .action_ring
+            .create_setup("Gaming")
+            .expect("create Gaming");
+        legacy_dev
+            .action_ring
+            .setup_mut(Some("Gaming"))
+            .expect("Gaming setup")
+            .default
+            .set_action(
+                ActionRingSlot::Top,
+                Some(RingAction::new(Action::Paste).expect("valid")),
+            );
+
+        config
+            .devices
+            .insert("receiver:82839805:slot:1".to_string(), legacy_dev);
+        config
+            .devices
+            .insert("unit:6be9d300".to_string(), canonical_dev);
+
+        let canonical = PhysicalDeviceKey::parse("unit:6be9d300").expect("valid");
+        config.adopt_route(&canonical, "receiver:82839805:slot:1", None);
+
+        let folded = &config.devices["unit:6be9d300"].action_ring;
+        assert_eq!(
+            folded.default.slots[&ActionRingSlot::Top].action(),
+            &Action::Copy
+        );
+        assert_eq!(
+            folded.setups["Gaming"].default.slots[&ActionRingSlot::Top].action(),
+            &Action::Paste
         );
     }
 }

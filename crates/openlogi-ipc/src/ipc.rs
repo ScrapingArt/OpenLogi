@@ -195,7 +195,9 @@ pub use succession::Identity;
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
 /// v47: `Action::SmartZoom` appended after `EasySwitchChannel3` — the
-///      trackpad's two-finger double-tap zoom gesture on macOS.
+///      trackpad's two-finger double-tap zoom gesture on macOS;
+///      `Action::ShowActionsRing` gained an optional named setup payload
+///      (`Option<String>`).
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the

@@ -351,8 +351,10 @@ impl Armed {
                     running.apply_watcher(event, &inventory_refresh).await;
                 }
                 Some(request) = running.inputs.triggers.recv() => match request {
-                    ActionRequest::ShowActionsRing { device_key } => {
-                        running.begin_action_ring(device_key.as_deref()).await;
+                    ActionRequest::ShowActionsRing { device_key, setup } => {
+                        running
+                            .begin_action_ring(device_key.as_deref(), setup.as_deref())
+                            .await;
                     }
                     ActionRequest::ActionsRingTriggerReleased => running.release_action_ring(),
                     ActionRequest::TurnKeypadPage { device_key, turn } => {
@@ -608,7 +610,7 @@ impl Running {
         }
     }
 
-    async fn begin_action_ring(&self, device_key: Option<&str>) {
+    async fn begin_action_ring(&self, device_key: Option<&str>, setup: Option<&str>) {
         // A second trigger press while the ring is showing closes it.
         if let Some(dismissed) = self.inputs.ring.dismiss_active() {
             self.ring_haptics.end_session(dismissed);
@@ -618,7 +620,7 @@ impl Running {
             .orchestrator
             .lock()
             .await
-            .action_ring_session(device_key)
+            .action_ring_session(device_key, setup)
         {
             let haptic_route = session.haptic_route.clone();
             let invocation = self.inputs.ring.begin(session);

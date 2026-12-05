@@ -72,6 +72,8 @@ pub enum ActionRequest {
     ShowActionsRing {
         /// The pressing device.
         device_key: Option<String>,
+        /// Named setup to display, or `None` for the default setup.
+        setup: Option<String>,
     },
     /// A button whose press opened the Actions Ring was released.
     ActionsRingTriggerReleased,
@@ -260,7 +262,10 @@ struct ActionExecutor {
 fn agent_request(action: &Action, device_key: Option<&str>) -> Option<ActionRequest> {
     let device_key = device_key.map(str::to_owned);
     match action {
-        Action::ShowActionsRing => Some(ActionRequest::ShowActionsRing { device_key }),
+        Action::ShowActionsRing(setup) => Some(ActionRequest::ShowActionsRing {
+            device_key,
+            setup: setup.clone(),
+        }),
         Action::PreviousKeypadPage => Some(ActionRequest::TurnKeypadPage {
             device_key,
             turn: PageTurn::Previous,
@@ -754,7 +759,7 @@ impl ButtonEventHandler {
                     if press.captured_by_os_hook() {
                         log_bound_action(press.control(), action);
                     }
-                    if matches!(action, Action::ShowActionsRing) {
+                    if matches!(action, Action::ShowActionsRing(_)) {
                         self.ring_triggers.insert(press.token().clone());
                     }
                     self.start_action(press.token(), action, press.device_key(), press.target());
@@ -1353,7 +1358,7 @@ mod tests {
         };
 
         executor.dispatch_to(
-            &Action::ShowActionsRing,
+            &Action::ShowActionsRing(None),
             Some("mouse"),
             ActionDispatchTarget::for_pointer(
                 Some(PointerPress::distinct(
@@ -1366,7 +1371,27 @@ mod tests {
         assert_eq!(
             ring_rx.try_recv(),
             Ok(ActionRequest::ShowActionsRing {
-                device_key: Some("mouse".to_owned())
+                device_key: Some("mouse".to_owned()),
+                setup: None,
+            })
+        );
+
+        executor.dispatch_to(
+            &Action::ShowActionsRing(Some("Gaming".to_string())),
+            Some("mouse"),
+            ActionDispatchTarget::for_pointer(
+                Some(PointerPress::distinct(
+                    openlogi_hook::PointerTarget::Unavailable,
+                )),
+                || None,
+            ),
+        );
+
+        assert_eq!(
+            ring_rx.try_recv(),
+            Ok(ActionRequest::ShowActionsRing {
+                device_key: Some("mouse".to_owned()),
+                setup: Some("Gaming".to_string()),
             })
         );
     }
@@ -1392,8 +1417,11 @@ mod tests {
         )
         .expect("the button worker must start");
         let buttons = runtime.dispatcher().buttons;
-        let ring = Binding::Single(Action::ShowActionsRing);
-        let opened = ActionRequest::ShowActionsRing { device_key: None };
+        let ring = Binding::Single(Action::ShowActionsRing(Some("Gaming".to_string())));
+        let opened = ActionRequest::ShowActionsRing {
+            device_key: None,
+            setup: Some("Gaming".to_string()),
+        };
 
         buttons
             .try_hook_down(ButtonId::MiddleClick, Some(&ring))

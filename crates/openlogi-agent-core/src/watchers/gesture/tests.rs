@@ -1066,7 +1066,7 @@ async fn gesture_click_without_a_double_click_binding_fires_every_click_at_once(
     configured.dispatch.gesture_bindings.insert(
         ButtonId::GestureButton,
         [
-            (GestureDirection::Click, Action::ShowActionsRing),
+            (GestureDirection::Click, Action::ShowActionsRing(None)),
             (GestureDirection::DoubleClick, Action::None),
         ]
         .into(),
@@ -1149,7 +1149,7 @@ async fn gesture_double_click_debounces_custom_window_and_drops_expired_pending_
     configured.dispatch.gesture_bindings.insert(
         ButtonId::GestureButton,
         [
-            (GestureDirection::Click, Action::ShowActionsRing),
+            (GestureDirection::Click, Action::ShowActionsRing(None)),
             (GestureDirection::DoubleClick, Action::Copy),
         ]
         .into(),
@@ -1258,7 +1258,7 @@ async fn held_wheel_zoom_suppresses_click_and_posts_magnification() {
     let mut configured = plan();
     configured.dispatch.bindings.insert(
         ButtonId::Back,
-        Binding::WheelHold(WheelHoldBinding::zoom(Action::ShowActionsRing)),
+        Binding::WheelHold(WheelHoldBinding::zoom(Action::ShowActionsRing(None))),
     );
     assert_eq!(
         configured.dispatch.bindings[&ButtonId::Back].wheel_hold_mode(),

@@ -62,7 +62,7 @@ const CARD_EDGE_INSET: f32 = SIDE_GAP;
 
 const HOTSPOT_DOT: f32 = 12.;
 /// Left out for a device without an Actions Ring tab.
-const NO_ACTIONS_RING: &[Action] = &[Action::ShowActionsRing];
+const NO_ACTIONS_RING: &[Action] = &[Action::ShowActionsRing(None)];
 
 /// The held actions, which only a button press can run.
 fn held_actions(offer_gshift: bool) -> &'static [Action] {
@@ -714,6 +714,7 @@ impl Render for MouseModelView {
 
         let (click_action, double_click_action, hold_action, wheel_hold_mode, debounce_ms) =
             self.selected_button_inspector_details(layout, cx);
+        let action_ring_setups = action_ring_setups(cx);
 
         let inspector = binding_inspector(
             BindingInspectorData {
@@ -734,12 +735,27 @@ impl Render for MouseModelView {
                 hold_action: hold_action.as_ref(),
                 wheel_hold_mode,
                 debounce_ms,
+                action_ring_setups: &action_ring_setups,
             },
             self.action_picker_context(&view),
             cx,
         );
         workspace_layout(canvas, profile_status, inspector, &self.focus_handle, view)
     }
+}
+
+fn action_ring_setups(cx: &App) -> Vec<String> {
+    AppState::try_read(cx).map_or_else(
+        || vec![openlogi_core::binding::DEFAULT_SETUP_NAME.to_string()],
+        |state| {
+            state
+                .current_action_ring()
+                .setup_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        },
+    )
 }
 
 /// The canvas around `band`, which holds the model and its cards laid out

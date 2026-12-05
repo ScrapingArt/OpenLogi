@@ -288,7 +288,7 @@ impl Action {
             | Action::EasySwitchChannel1
             | Action::EasySwitchChannel2
             | Action::EasySwitchChannel3
-            | Action::ShowActionsRing
+            | Action::ShowActionsRing(_)
             | Action::PreviousKeypadPage
             | Action::NextKeypadPage
             | Action::OpenApplication(_)
