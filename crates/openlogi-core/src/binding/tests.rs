@@ -255,6 +255,24 @@ fn show_actions_ring_serde_compatibility() {
         deserialized_table_default.action,
         Action::ShowActionsRing(None)
     );
+
+    // Empty and whitespace-only setup names normalize to None across all TOML forms
+    for empty_toml in [
+        "action = \"ShowActionsRing:\"\n",
+        "action = \"ShowActionsRing:   \"\n",
+        "action = { action = \"ShowActionsRing\", setup = \"\" }\n",
+        "action = { action = \"ShowActionsRing\", setup = \"   \" }\n",
+        "action = { ShowActionsRing = \"\" }\n",
+        "action = { ShowActionsRing = \"   \" }\n",
+    ] {
+        let deserialized_empty: Wrapper =
+            toml::from_str(empty_toml).expect("deserialize empty setup form");
+        assert_eq!(
+            deserialized_empty.action,
+            Action::ShowActionsRing(None),
+            "expected empty setup in {empty_toml:?} to normalize to None"
+        );
+    }
 }
 
 #[test]

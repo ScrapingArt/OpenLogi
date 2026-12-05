@@ -871,13 +871,19 @@ impl<'de> Deserialize<'de> for Action {
                             setup.filter(|s| !s.trim().is_empty()),
                         ));
                     }
-                    ActionWire::deserialize(serde::de::value::MapAccessDeserializer::new(
-                        FirstKeyMapAccess {
+                    let action = ActionWire::deserialize(
+                        serde::de::value::MapAccessDeserializer::new(FirstKeyMapAccess {
                             first_key: Some(first_key),
                             map,
-                        },
-                    ))
-                    .map(Action::from)
+                        }),
+                    )
+                    .map(Action::from)?;
+                    Ok(match action {
+                        Action::ShowActionsRing(setup) => {
+                            Action::ShowActionsRing(setup.filter(|s| !s.trim().is_empty()))
+                        }
+                        other => other,
+                    })
                 }
             }
 
