@@ -68,6 +68,29 @@ fn v9_without_disabled_keys_loads_and_a_save_stamps_the_current_schema() {
 }
 
 #[test]
+fn v10_and_v11_configs_load_into_v12_with_default_scroll_engine() {
+    assert_eq!(SCHEMA_VERSION, 12);
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (version, extra) in [
+        (10, "[devices.mouse]\nsmooth_wheel = true\n"),
+        (
+            11,
+            "[flow]\nenabled = true\n[devices.mouse]\nsmooth_wheel = true\n",
+        ),
+    ] {
+        let path = dir.path().join(format!("config-v{version}.toml"));
+        fs::write(&path, format!("schema_version = {version}\n{extra}")).expect("write config");
+        let cfg = Config::load_from_path(&path).expect("v10/v11 config should load");
+        assert_eq!(cfg.schema_version, 12);
+        assert_eq!(
+            cfg.app_settings.scroll_engine_mode,
+            ScrollEngineMode::UpstreamMomentum
+        );
+        assert!(cfg.smooth_wheel("mouse"));
+    }
+}
+
+#[test]
 fn schema_version_zero_is_rejected() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("config.toml");

@@ -675,3 +675,119 @@ fn migrating_leaves_a_direct_key_with_no_physical_identity_untouched() {
     );
     assert!(!config.devices.contains_key("unit:00000000"));
 }
+
+#[test]
+fn live_v10_config_fixture_migrates_to_v12_without_data_loss() {
+    let fixture = r#"schema_version = 10
+selected_device = "unit:11223344"
+
+[app_settings]
+smooth_scroll = true
+
+[devices."unit:11223344"]
+smooth_wheel = true
+smartshift = { mode = "ratchet", auto_disengage = 12, tunable_torque = 0 }
+button_debounce = { DpiToggle = 400, GestureButton = 150, MiddleClick = 150 }
+
+[devices."unit:11223344".bindings]
+Back = { click = "MouseBack", double = "SmartZoom", hold = "MissionControl" }
+
+[devices."unit:11223344".bindings.DpiToggle]
+Click = "ShowActionsRing"
+DoubleClick = "SmartZoom"
+Hold = "AppExpose"
+
+[devices."unit:11223344".bindings.MiddleClick]
+Click = "None"
+DoubleClick = "None"
+Hold = "None"
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(&path, fixture).expect("write v10 fixture");
+
+    let (config, mut file) = ConfigFile::load_from_path(&path).expect("load v10 live fixture");
+    assert_eq!(config.schema_version, 12);
+    assert!(config.app_settings.smooth_scroll);
+    assert_eq!(
+        config.app_settings.scroll_engine_mode,
+        ScrollEngineMode::UpstreamMomentum
+    );
+    assert!(config.smooth_wheel("unit:11223344"));
+
+    let smartshift = config
+        .smartshift("unit:11223344")
+        .expect("smartshift preserved");
+    assert_eq!(smartshift.mode, WheelMode::Ratchet);
+    assert_eq!(u8::from(smartshift.auto_disengage), 12);
+    assert_eq!(smartshift.tunable_torque, None);
+
+    assert_eq!(
+        config.button_debounce_ms("unit:11223344", ButtonId::DpiToggle),
+        Some(400)
+    );
+    assert_eq!(
+        config.button_debounce_ms("unit:11223344", ButtonId::GestureButton),
+        Some(150)
+    );
+    assert_eq!(
+        config.button_debounce_ms("unit:11223344", ButtonId::MiddleClick),
+        Some(150)
+    );
+
+    let bindings = config.stored_bindings("unit:11223344");
+    let Some(Binding::MultiClick(back)) = bindings.get(&ButtonId::Back) else {
+        panic!("expected MultiClick binding for Back");
+    };
+    assert_eq!(back.click(), &Action::MouseBack);
+    assert_eq!(back.double(), &Action::SmartZoom);
+    assert_eq!(back.hold(), Some(&Action::MissionControl));
+
+    let Some(Binding::Gesture(dpi_toggle)) = bindings.get(&ButtonId::DpiToggle) else {
+        panic!("expected Gesture binding for DpiToggle");
+    };
+    assert_eq!(
+        dpi_toggle.get(&GestureDirection::Click),
+        Some(&Action::ShowActionsRing(None))
+    );
+    assert_eq!(
+        dpi_toggle.get(&GestureDirection::DoubleClick),
+        Some(&Action::SmartZoom)
+    );
+    assert_eq!(
+        dpi_toggle.get(&GestureDirection::Hold),
+        Some(&Action::AppExpose)
+    );
+
+    let Some(Binding::Gesture(middle_click)) = bindings.get(&ButtonId::MiddleClick) else {
+        panic!("expected Gesture binding for MiddleClick");
+    };
+    assert_eq!(
+        middle_click.get(&GestureDirection::Click),
+        Some(&Action::None)
+    );
+    assert_eq!(
+        middle_click.get(&GestureDirection::DoubleClick),
+        Some(&Action::None)
+    );
+    assert_eq!(
+        middle_click.get(&GestureDirection::Hold),
+        Some(&Action::None)
+    );
+
+    file.save(&config).expect("save migrated v12 config");
+    let saved = fs::read_to_string(&path).expect("read saved config");
+    assert!(saved.starts_with("schema_version = 12\n"), "{saved}");
+    assert!(dir.path().join("config.toml.v10.bak").exists());
+
+    let reloaded = Config::load_from_path(&path).expect("reload migrated v12 config");
+    assert_eq!(reloaded.schema_version, 12);
+    assert_eq!(
+        reloaded.stored_bindings("unit:11223344"),
+        config.stored_bindings("unit:11223344")
+    );
+    assert_eq!(
+        reloaded.devices["unit:11223344"].button_debounce,
+        config.devices["unit:11223344"].button_debounce
+    );
+}

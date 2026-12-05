@@ -69,6 +69,12 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// persisted shape or enum vocabulary changes; readers inspect this value
 /// before consuming the rest of the file.
 ///
+/// v12 adds app-wide `scroll_engine_mode`, [`Action::SmartZoom`], multi-click
+/// button bindings (`MultiClickBinding`), `HeldWheel::Zoom`, per-button
+/// `button_debounce`, `GestureDirection::{DoubleClick, Hold}`, and named
+/// `action_ring.setups`. Older v10/v11 files load seamlessly and default
+/// `scroll_engine_mode` to [`ScrollEngineMode::UpstreamMomentum`].
+///
 /// v11 adds the `[flow]` section for cross-machine device handoff. Nothing
 /// older needs migrating, and a file without it loads as disabled Flow. The
 /// bump makes a v10 build refuse a file that may hold `[flow]` at the version
@@ -132,7 +138,7 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// next save; [`Config::load_from_path`] accepts supported versions `1` through
 /// [`SCHEMA_VERSION`] so an invalid or forward file fails loudly instead of
 /// silently losing bindings.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
